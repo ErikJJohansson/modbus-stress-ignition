@@ -13,47 +13,78 @@ comparing gateways / industrial PCs. It stops after the first
 step below the efficiency threshold plus exactly one confirming
 step.
 
-DEVICE GATING (chunk L, Erik's decision Dec 8 2026 — this replaced
-the chunk I/K per-step tag prune + gateway restart): the sweep is
-defined by a MAXIMUM configuration — the largest step's tag total
-spread evenly across the device count — and steps are selected by
-enabling whole devices, never by editing tags:
+TWO MODES (chunk M, Erik's decision Dec 8 2026: keep both —
+gating for quick checks, prune for official numbers). The mode is
+recorded in the sweep's config snapshot, every step row, and both
+report files; reports from different modes are NOT directly
+comparable.
 
-- One-time setup (before step 1, and only when needed): the
-  device resources are ensured (clone-based), the simulator is
-  reconfigured ONCE to the max configuration for the whole sweep,
-  and the gateway tag tree is checked against the max plan via the
-  tags export route. If the counts don't match exactly — the
-  normal case after the old prune design left most of the tree
-  disabled — the full max plan is imported (Overwrite re-enables
-  everything) and the tree is re-verified; a tree that still
-  doesn't match aborts the sweep loudly.
-- Per step: a step of T tags needs the first T / per-device-tags
-  devices enabled and the rest disabled. Device enable/disable
-  goes through the resources API (GET the resource, PUT it back
-  with only ``enabled`` flipped) and takes effect LIVE — verified
+- ``gate`` (default) — DEVICE GATING (chunk L). The sweep is
+  defined by a MAXIMUM configuration — the largest step's tag
+  total spread evenly across the device count — and steps are
+  selected by enabling whole devices, never by editing tags. A
+  one-time setup (before step 1, and only when needed) ensures
+  the device resources, reconfigures the simulator ONCE to the
+  max configuration, and checks the gateway tag tree against the
+  max plan via the tags export route, importing the full max
+  plan to repair it when the counts differ. Per step, the first
+  T / per-device-tags devices are enabled and the rest disabled
+  through the resources API (GET the resource, PUT it back with
+  only ``enabled`` flipped) — which takes effect LIVE (verified
   Dec 8: disabled devices stop polling immediately, no gateway
-  restart (unlike tag-level disabling by import, which the
-  running gateway ignores until a restart — the chunk K finding
-  that made the old design restart the gateway). The step then
-  verifies the device states by re-reading them, resets the
-  simulator's counters, scans + settles behind a zero-error gate
-  — docs/SETUP.md §7 — and measures with the standard benchmark
-  path (modbus_stress.benchmark.measure). The returned report is
-  built by the sim from its (max) configuration, so the sweep
-  rescopes it to the step's enabled subset before recording it:
-  the demand/coverage math uses the STEP total, not the max.
-- Granularity: steps are whole devices. The largest step must
-  divide evenly across the device count, and every step must be
-  a multiple of the resulting per-device tag count — validated
-  at plan time (CLI, --dry-plan, dashboard, runner alike).
+  restart). The step verifies the device states by re-reading
+  them, resets the simulator's counters, scans + settles behind
+  a zero-error gate — docs/SETUP.md §7 — and measures with the
+  standard benchmark path (modbus_stress.benchmark.measure); the
+  report, built by the sim from its max configuration, is
+  rescoped to the step's enabled subset, so the demand/coverage
+  math uses the STEP total. Granularity: steps are whole
+  devices — the largest step must divide evenly across the
+  device count and every step must be a multiple of the
+  per-device tag count, validated at plan time (CLI, --dry-plan,
+  dashboard, runner alike). Accepted trade-off: at low steps the
+  gateway still carries all max-tree tag configs in its
+  execution engine; tags on disabled devices evaluate cheaply
+  (bad quality, no traffic) but not free, so low-step numbers
+  read pessimistically (~20 efficiency points at the low end,
+  measured Dec 8). The distortion is zero at the max step.
 
-Accepted trade-off (Erik approved, docs/SETUP.md §7): at low
-steps the gateway still carries all max-tree tag configs in its
-execution engine; tags on disabled devices evaluate cheaply (bad
-quality, no traffic) but not free, so low-step numbers are
-slightly pessimistic. The distortion is zero at the max step,
-where the whole tree is live anyway.
+- ``prune`` — PER-STEP TAG PRUNE (chunk I/K, restored). Each step
+  fully re-set-ups the gateway, in this order: stale-tag prune
+  (export, diff, disable) FIRST, while the simulator still runs
+  the previous configuration; device resources; simulator
+  reconfigure to the step plan; chunked tag import; export-based
+  enabled-count verification; a gateway restart when the prune
+  disabled >0 tags; simulator stats reset; config scan + settle
+  behind the zero-error gate; measure. This measures a TRUE
+  N-tag gateway — the gateway's tree holds exactly the step's
+  tags — which is why prune numbers are the official ones. Step
+  totals are arbitrary (no whole-device granularity). The
+  restart: disabling tags by import updates the gateway's config
+  store, but — observed live on Ignition 8.3.10 — the running
+  gateway KEEPS POLLING already-running disabled tags (~600
+  error req/s indefinitely) until the gateway is restarted;
+  after a restart the same config polls with zero errors. So a
+  prune step whose prune disabled >0 tags restarts the gateway
+  (via the operator-supplied ``--gateway-restart-cmd`` /
+  ``GATEWAY_RESTART_CMD``) and waits for StatusPing to report
+  RUNNING before measuring; without a restart command such a
+  step fails loudly rather than measuring a contaminated tag
+  set. Steps whose prune disabled nothing (the normal
+  ascending-ladder case after step 1) never restart.
+
+Transport hardening (chunk N): a gateway coming back from a
+restart resets connections as a matter of course, and the
+exception that surfaces is often http.client.RemoteDisconnected
+— a ConnectionResetError, NOT a URLError. The sweep treats the
+whole transient transport family (see TRANSPORT_ERRORS) as
+retryable/convertible: the readiness wait retries resets inside
+its 240 s window, the trial guard and the scan trigger get a
+bounded retry, and any transport failure that still escapes a
+step's execution is recorded as that step's failure with the
+transport problem named — never a bare fatal with no step rows
+(the Dec 8 prune smoke run died exactly that way, after an
+otherwise perfect prune + restart).
 
 Safety rails:
 - Gateway writes need the session cookie + CSRF token, taken from
@@ -61,6 +92,10 @@ Safety rails:
   chunk G convention). They are never accepted on the command line
   and never written anywhere. A step that needs them and finds them
   absent fails before anything is changed.
+- The gateway restart command is operator-supplied configuration
+  (--gateway-restart-cmd / GATEWAY_RESTART_CMD, prune mode only),
+  never derived from gateway or simulator data; it runs on the
+  sweep host with shell=True, only when a prune step disabled tags.
 - The sweep only ever touches Stress* device resources and the
   [default]StressSim tag tree. Device names/ports come from the
   simulator's own plan, never from CLI input.
@@ -68,22 +103,26 @@ Safety rails:
   device's complete settings tree (the resources API rejects
   partial trees — see docs/SETUP.md §3). If no Stress device exists
   to clone, the sweep aborts rather than guessing a tree.
-- Before the one-time setup and every step, a trial guard checks
-  the gateway's trial clock anonymously; too little trial left
-  aborts the whole sweep.
+- Before the one-time setup (gate) and every step (both modes), a
+  trial guard checks the gateway's trial clock anonymously; too
+  little trial left aborts the whole sweep.
 
-Leave-state: the simulator stays at the max configuration and the
-gateway stays gated at the last executed step (pass or fail). The
-sweep report says so plainly.
+Leave-state: gate mode leaves the simulator at the max
+configuration and the gateway gated at the last executed step;
+prune mode leaves sim + gateway configured at the last executed
+step (pass or fail). The sweep report says so plainly.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import http.client
 import json
 import os
 import re
+import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -113,16 +152,68 @@ _IMPORT_PATH = "/data/api/v1/tags/import"
 _EXPORT_PATH = "/data/api/v1/tags/export"
 _SCAN_PATH = "/data/api/v1/scan/config"
 _TRIAL_PATH = "/data/api/v1/trial"
+_PING_PATH = "/StatusPing"
 _TAG_ROOT = "StressSim"
+# Gateway restart readiness (chunk K, prune mode): after a restart
+# command, poll StatusPing every few seconds until it reports
+# RUNNING; give up after this long and fail the step (a gateway
+# that never comes back must not be measured, and must not hang
+# the sweep forever).
+RESTART_READY_TIMEOUT_S = 240.0
+RESTART_POLL_INTERVAL_S = 3.0
 # Trial margin on top of (settle + measure) per step: re-setup work
 # (device writes, imports) also burns trial clock.
 TRIAL_MARGIN_S = 120
+# Bounded transport retry (chunk N): gateway calls where a
+# transient transport failure is plausible (trial guard, scan
+# trigger) are retried this many times with a short backoff
+# before the step fails. The readiness wait has its own budget —
+# the 240 s window above — not an attempt count.
+TRANSPORT_RETRY_ATTEMPTS = 3
+TRANSPORT_RETRY_DELAY_S = 1.0
 # Settle error gate: any Modbus exception response during settle
 # fails the step; the share form of the same rule, for the record.
 ERROR_SHARE_LIMIT_PCT = 0.1
 # How far past the needed device count to look for a clone template
 # or extra devices from a previous, larger configuration.
 _PROBE_EXTRA = 500
+
+# The two sweep modes (chunk M). ``gate`` = device gating (quick
+# checks); ``prune`` = per-step tag prune + conditional gateway
+# restart (official numbers). The meanings are the one-liners the
+# sweep Markdown prints next to the mode.
+SWEEP_MODES = ("gate", "prune")
+MODE_MEANINGS = {
+    "gate": "full max tree resident; steps gate whole devices — "
+            "low-step numbers read pessimistically",
+    "prune": "true N-tag gateway (tree pruned to each step; "
+             "gateway restarted when a prune disabled tags)",
+}
+
+
+def validate_mode(mode) -> str:
+    """Normalise + validate a sweep mode, returning "gate" or
+    "prune". Raises ValueError naming the valid modes — called at
+    plan time by the CLI (including --dry-plan), the dashboard
+    validator, and the runner itself, so an unknown mode fails
+    loudly before anything is touched."""
+    normalized = str(mode or "").strip().lower()
+    if normalized not in SWEEP_MODES:
+        raise ValueError(
+            f"unknown sweep mode {mode!r}: must be one of "
+            f"{', '.join(SWEEP_MODES)} (gate = quick device-gating "
+            f"checks; prune = official true-N-tag numbers)"
+        )
+    return normalized
+
+
+def _run_restart_command(command: str) -> int:
+    """Run the operator-supplied gateway restart command on this
+    host (shell=True: the command is an operator's own string, e.g.
+    ``docker restart ignition-gateway`` or a systemctl line) and
+    return its exit code."""
+    return subprocess.run(command, shell=True).returncode
+
 
 # Direct connections only: sim + gateway endpoints are local/LAN by
 # design and must not be routed through any configured HTTP proxy.
@@ -146,6 +237,73 @@ class _SweepStopped(Exception):
     never escapes ``SweepRunner.run``."""
 
 
+# The transient transport family (chunk N). A gateway that is
+# mid-restart resets connections as a matter of course, and the
+# exception that surfaces is NOT always a URLError:
+# http.client.RemoteDisconnected (raised when the peer closes or
+# resets the connection while the response is being read) is a
+# ConnectionResetError AND an http.client.HTTPException, but not
+# a URLError — the Dec 8 prune-mode smoke run died with exactly
+# that, escaping the readiness wait's SweepError-only handling
+# and aborting the sweep with a bare "Connection reset by peer"
+# and no step rows. Every member of this family is retryable /
+# convertible wherever the sweep talks to the gateway or the sim;
+# genuine programming errors are deliberately NOT in it, so they
+# still surface as bugs.
+TRANSPORT_ERRORS = (
+    ConnectionError,             # incl. ConnectionResetError,
+                                 # BrokenPipeError, and (via
+                                 # ConnectionResetError)
+                                 # http.client.RemoteDisconnected
+    TimeoutError,                # socket.timeout is an alias (3.10+)
+    socket.timeout,
+    http.client.HTTPException,   # incl. RemoteDisconnected,
+                                 # IncompleteRead, BadStatusLine
+    urllib.error.URLError,
+)
+
+
+class TransportError(SweepError):
+    """A gateway/simulator call failed at the transport layer
+    (connection reset, timeout, unreachable host). Raised by
+    HttpClient in place of the raw exception — chained as
+    ``__cause__`` — so runner code can tell a transient transport
+    failure apart from a genuine fatal SweepError and apply the
+    retry / step-failure conversion rules to it."""
+
+
+# What the runner's retry + conversion logic treats as a
+# transient transport failure: the raw family (what test fakes
+# and unconverted call sites raise) plus TransportError (what
+# the real HttpClient raises).
+RETRYABLE_TRANSPORT = TRANSPORT_ERRORS + (TransportError,)
+
+
+def _transport_label(exc: BaseException) -> str:
+    """A short human label for a transport failure, naming the
+    problem and the concrete exception, e.g. ``connection reset
+    (RemoteDisconnected: Remote end closed connection without
+    response)``. A TransportError is unwrapped to the raw
+    exception it chains, so the label names what actually
+    happened on the wire."""
+    if isinstance(exc, TransportError) and exc.__cause__ is not None:
+        exc = exc.__cause__
+    if isinstance(exc, ConnectionResetError):
+        # Includes http.client.RemoteDisconnected.
+        kind = "connection reset"
+    elif isinstance(exc, (TimeoutError, socket.timeout)):
+        kind = "connection timed out"
+    elif isinstance(exc, ConnectionError):
+        kind = "connection error"
+    elif isinstance(exc, http.client.HTTPException):
+        kind = "HTTP transport error"
+    elif isinstance(exc, urllib.error.URLError):
+        kind = "connection error"
+    else:
+        kind = "transport error"
+    return f"{kind} ({type(exc).__name__}: {exc})"
+
+
 # Slice length for stop-aware waits: with a stop event attached, a
 # long wait (settle, status poll) is slept in slices this long so a
 # stop request lands within ~a slice instead of after the full wait.
@@ -160,7 +318,12 @@ _STOP_SLICE_S = 0.25
 class HttpClient:
     """Minimal JSON HTTP client: request(method, path, body, params)
     -> (status, parsed_json_or_None). Transport failures raise
-    SweepError; HTTP error statuses are returned, not raised."""
+    TransportError (a SweepError) — the WHOLE transient family
+    (see TRANSPORT_ERRORS), not just URLError: a peer that resets
+    the connection mid-response raises RemoteDisconnected out of
+    the response read, and that must arrive as a recognisable
+    transport failure, not a raw exception. HTTP error statuses
+    are returned, not raised."""
 
     def __init__(self, base_url: str, headers: dict | None = None,
                  timeout: float = 120.0, opener=None):
@@ -184,8 +347,14 @@ class HttpClient:
                 status, raw = resp.status, resp.read()
         except urllib.error.HTTPError as exc:
             status, raw = exc.code, exc.read()
-        except urllib.error.URLError as exc:
-            raise SweepError(f"cannot reach {self.base_url}: {exc.reason}")
+        except TRANSPORT_ERRORS as exc:
+            # HTTPError is a URLError subclass and was handled
+            # above; everything else in the family is a transient
+            # transport failure (URLError included).
+            raise TransportError(
+                f"cannot reach {self.base_url}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
         parsed = None
         if raw:
             try:
@@ -387,6 +556,50 @@ def count_tree(tree: dict) -> tuple[int, int]:
     return len(tree), enabled
 
 
+def build_disable_import(stale: list) -> tuple[list, int]:
+    """Build the import body nodes that disable ``stale`` tags
+    (prune mode): [(relative_path, exported_config), ...] ->
+    (nodes, folder_count). Each tag's exported config is preserved
+    verbatim with ``enabled`` set to false, and the folder
+    structure relative to the root is rebuilt, so the Overwrite
+    import lands each config back on its own tag. ``folder_count``
+    counts every folder node in the payload (the gateway counts
+    each imported folder as one success — the convention the step
+    import relies on)."""
+    tree: dict = {}
+    for rel_path, config in stale:
+        parts = rel_path.split("/")
+        node = tree
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node.setdefault("\x00tags", []).append((parts[-1], config))
+
+    folder_count = 0
+
+    def emit(name, subtree):
+        nonlocal folder_count
+        folder_count += 1
+        folder = {"name": name, "tagType": "Folder", "tags": []}
+        for _tag_name, config in subtree.get("\x00tags", []):
+            disabled = copy.deepcopy(config)
+            disabled["enabled"] = False
+            folder["tags"].append(disabled)
+        for child_name in sorted(k for k in subtree if k != "\x00tags"):
+            folder["tags"].append(emit(child_name, subtree[child_name]))
+        return folder
+
+    nodes = []
+    for _tag_name, config in tree.get("\x00tags", []):
+        # A stale tag sitting directly under the root: the import
+        # body's top-level list takes bare tag configs too.
+        disabled = copy.deepcopy(config)
+        disabled["enabled"] = False
+        nodes.append(disabled)
+    for name in sorted(k for k in tree if k != "\x00tags"):
+        nodes.append(emit(name, tree[name]))
+    return nodes, folder_count
+
+
 # ---------------------------------------------------------------------------
 # The sweep runner
 # ---------------------------------------------------------------------------
@@ -413,11 +626,41 @@ class SweepRunner:
       finish (``"finished"``, carrying the final ``state`` and
       ``headline``). A progress callable that raises never breaks
       the sweep.
+
+    Mode + gateway restart collaborators (chunk M):
+
+    - ``mode``: ``"gate"`` (default) or ``"prune"`` — validated by
+      :func:`validate_mode` at construction, so an unknown mode
+      raises before anything runs. Gate mode uses the one-time
+      max setup + per-step device gating; prune mode re-set-ups
+      every step (prune, import, verify, conditional restart).
+    - ``gateway_restart_cmd`` (prune mode only): shell command
+      that restarts the gateway on the host running the sweep,
+      run only by a step whose prune disabled tags (imports alone
+      do not stop the gateway polling already-running disabled
+      tags — see the module docstring). When not passed, the
+      ``GATEWAY_RESTART_CMD`` environment variable (from ``env``)
+      is the default. ``None`` when neither is set: such a step
+      then fails loudly. Stored (unused) in gate mode.
+    - ``restart_runner``: callable(cmd) -> exit code; defaults to
+      a subprocess shell run. Tests inject a fake.
+
+    Transport hardening (chunk N):
+
+    - ``transport_retry_attempts`` / ``transport_retry_delay``:
+      the bounded retry applied by :meth:`_with_transport_retry`
+      to gateway calls where a transient transport failure is
+      plausible (the per-step trial guard, the scan trigger).
+      The post-restart readiness wait retries within its own
+      240 s window instead. Any transport-family exception that
+      still escapes a step's execution is converted by ``run``
+      into a recorded failed step — never a bare fatal.
     """
 
     def __init__(self, sim, gateway, *, sim_url: str, gateway_url: str,
                  devices: int, tag_group: str, step_duration: float,
                  settle_seconds: float, threshold: float, label: str,
+                 mode: str = "gate",
                  gateway_process: str = "ignition",
                  gateway_pid: int | None = None,
                  gateway_sample_interval: float = 2.0,
@@ -425,11 +668,18 @@ class SweepRunner:
                  sleep=time.sleep, log=print, measure_fn=None,
                  status_timeout: float = 300.0,
                  traffic_interval: float = 3.0,
-                 stop_event=None, progress=None):
+                 stop_event=None, progress=None,
+                 gateway_restart_cmd: str | None = None,
+                 restart_runner=None,
+                 restart_ready_timeout: float = RESTART_READY_TIMEOUT_S,
+                 restart_poll_interval: float = RESTART_POLL_INTERVAL_S,
+                 transport_retry_attempts: int = TRANSPORT_RETRY_ATTEMPTS,
+                 transport_retry_delay: float = TRANSPORT_RETRY_DELAY_S):
         self.sim = sim
         self.gateway = gateway
         self.sim_url = sim_url
         self.gateway_url = gateway_url
+        self.mode = validate_mode(mode)
         self.devices = devices
         self.tag_group = tag_group
         self.step_duration = float(step_duration)
@@ -447,11 +697,26 @@ class SweepRunner:
         self.traffic_interval = float(traffic_interval)
         self.stop_event = stop_event
         self.progress = progress
-        # Device-gating state, established by run() before the
-        # first step: the maximum configuration (largest step),
-        # the per-device tag count (the step granularity), the tag
-        # provider, and the max plan's device list. The one-time
-        # setup fills the last two in.
+        # Prune-mode gateway restart (chunk K plumbing, restored
+        # by chunk M for prune mode only): an explicit command
+        # wins; the environment is the default (the dashboard
+        # relies on this: GATEWAY_RESTART_CMD in the server
+        # process's env, a per-run body field overrides it).
+        self.gateway_restart_cmd = (
+            gateway_restart_cmd or self.env.get("GATEWAY_RESTART_CMD") or None
+        )
+        self.restart_runner = restart_runner or _run_restart_command
+        self.restart_ready_timeout = float(restart_ready_timeout)
+        self.restart_poll_interval = float(restart_poll_interval)
+        self.transport_retry_attempts = int(transport_retry_attempts)
+        self.transport_retry_delay = float(transport_retry_delay)
+        # Device-gating state (gate mode), established by run()
+        # before the first step: the maximum configuration
+        # (largest step), the per-device tag count (the step
+        # granularity), the tag provider, and the max plan's
+        # device list. The one-time setup fills the last two in.
+        # In prune mode _per_device_tags stays None — prune steps
+        # are arbitrary totals with no whole-device granularity.
         self._max_total: int | None = None
         self._per_device_tags: int | None = None
         self._provider: str = "default"
@@ -490,6 +755,42 @@ class SweepRunner:
         if self.stop_event.is_set():
             raise _SweepStopped()
 
+    # -- transport retry (chunk N) --------------------------------------------
+    def _with_transport_retry(self, phase: str, fn):
+        """Call ``fn()`` retrying transient transport failures a
+        bounded number of times with a short backoff, and return
+        its result. ``phase`` names where the call belongs in the
+        step (e.g. "the scan trigger") for the failure reason.
+
+        Used for gateway calls where a transport failure is
+        plausible but the call itself is safe to repeat (idempotent
+        reads, the scan trigger). Deliberately NOT used for POST
+        tag imports: an import that fails mid-body at the
+        transport layer fails the step cleanly instead (the
+        step-level conversion in ``run`` records it) — blindly
+        re-POSTing a large import body is not obviously safe.
+        On exhaustion the last transport failure becomes a
+        StepFailed naming the transport problem and the phase."""
+        attempts = max(1, self.transport_retry_attempts)
+        last_exc = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return fn()
+            except RETRYABLE_TRANSPORT as exc:
+                last_exc = exc
+                if attempt >= attempts:
+                    break
+                self.log(
+                    f"{phase}: {_transport_label(exc)} — retrying "
+                    f"({attempt}/{attempts})"
+                )
+                self._sleep(self.transport_retry_delay * attempt)
+        raise StepFailed(
+            f"gateway {_transport_label(last_exc)} during {phase} "
+            f"— all {attempts} attempt(s) failed at the transport "
+            f"layer, so the step cannot proceed"
+        ) from last_exc
+
     # -- auth ---------------------------------------------------------------
     def _auth_ok(self) -> bool:
         return bool(self.env.get("GATEWAY_COOKIE")) and bool(
@@ -518,15 +819,18 @@ class SweepRunner:
         exits (a failed step or a fatal SweepError).
         ``completed_ok`` is True only for ``"completed"``."""
         steps = list(steps)
-        # Plan-time ladder validation (device gating): an
+        # Plan-time ladder validation (gate mode only): an
         # un-gateable ladder aborts before anything is touched.
+        # Prune mode has no whole-device granularity — its steps
+        # are arbitrary totals, so the ladder rule does not apply.
         ladder_error = None
         per_device = None
         max_total = max(steps) if steps else None
-        try:
-            per_device = validate_step_ladder(steps, self.devices)
-        except ValueError as exc:
-            ladder_error = str(exc)
+        if self.mode == "gate":
+            try:
+                per_device = validate_step_ladder(steps, self.devices)
+            except ValueError as exc:
+                ladder_error = str(exc)
         self._max_total = max_total
         self._per_device_tags = per_device
         rate_ms = dict(TAG_GROUPS).get(self.tag_group, 1000)
@@ -536,6 +840,7 @@ class SweepRunner:
             "label": self.label,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "profile": {
+                "mode": self.mode,
                 "device_count": self.devices,
                 "tag_group": self.tag_group,
                 "tag_group_rate_ms": rate_ms,
@@ -554,21 +859,34 @@ class SweepRunner:
             "leave_state": None,
             "state": "running",
         }
+        if self.mode == "prune":
+            # Whether a restart command is available to prune
+            # steps that disable tags (the command itself is never
+            # recorded — see the dashboard's bool-only rule).
+            sweep["profile"]["gateway_restart_cmd_configured"] = bool(
+                self.gateway_restart_cmd
+            )
+        started_config = {
+            "mode": self.mode,
+            "devices": self.devices,
+            "tag_group": self.tag_group,
+            "threshold": self.threshold,
+            "step_duration": self.step_duration,
+            "settle_seconds": self.settle_seconds,
+            "label": self.label,
+            "max_total": max_total,
+            "per_device_tags": per_device,
+        }
+        if self.mode == "prune":
+            started_config["gateway_restart_cmd_configured"] = bool(
+                self.gateway_restart_cmd
+            )
         self._emit_progress({
             "event": "started",
             "state": "running",
             "total_steps": len(steps),
             "steps_planned": list(steps),
-            "config": {
-                "devices": self.devices,
-                "tag_group": self.tag_group,
-                "threshold": self.threshold,
-                "step_duration": self.step_duration,
-                "settle_seconds": self.settle_seconds,
-                "label": self.label,
-                "max_total": max_total,
-                "per_device_tags": per_device,
-            },
+            "config": started_config,
         })
         ok = True
         state = "completed"
@@ -587,7 +905,10 @@ class SweepRunner:
                 "was executed — sim + gateway untouched."
             )
             terminal = "aborted"
-        else:
+        elif self.mode == "gate":
+            # Gate mode's one-time max setup. Prune mode has no
+            # prepare phase — its per-step setup does everything
+            # (auth + trial guard included) inside each step.
             terminal = self._prepare(sweep, steps)
         if terminal is not None:
             ok = False
@@ -598,17 +919,25 @@ class SweepRunner:
                   state = "stopped"
                   ok = False
                   done = sweep["steps"][-1]["total_tags"] if sweep["steps"] else None
-                  sweep["leave_state"] = (
-                      f"the sweep was stopped before the {tags}-tag "
-                      f"step; simulator + gateway left at the last "
-                      f"executed step ({done} tags) — still configured "
-                      f"and polling."
-                      if done is not None else
-                      "the sweep was stopped before the first step; "
-                      "the one-time max setup was applied (simulator "
-                      "at the max configuration, gateway tag tree at "
-                      "the max plan) but no step was measured."
-                  )
+                  if done is not None:
+                      sweep["leave_state"] = (
+                          f"the sweep was stopped before the {tags}-tag "
+                          f"step; simulator + gateway left at the last "
+                          f"executed step ({done} tags) — still configured "
+                          f"and polling."
+                      )
+                  elif self.mode == "gate":
+                      sweep["leave_state"] = (
+                          "the sweep was stopped before the first step; "
+                          "the one-time max setup was applied (simulator "
+                          "at the max configuration, gateway tag tree at "
+                          "the max plan) but no step was measured."
+                      )
+                  else:
+                      sweep["leave_state"] = (
+                          "the sweep was stopped before the first step; "
+                          "sim + gateway untouched."
+                      )
                   break
               self._emit_progress({
                   "event": "step_started",
@@ -629,23 +958,28 @@ class SweepRunner:
                   )
                   break
               except StepFailed as exc:
-                  self.log(f"step {tags} tags: FAILED — {exc}")
-                  row = {
-                      "total_tags": tags,
-                      "device_count": self.devices,
-                      "status": "failed",
-                      "failure_reason": str(exc),
-                  }
-                  sweep["steps"].append(row)
-                  self._emit_progress({
-                      "event": "step_completed",
-                      "index": index,
-                      "total_steps": len(steps),
-                      "step": row,
-                  })
-                  sweep["leave_state"] = (
-                      f"simulator + gateway left mid-setup for the "
-                      f"{tags}-tag step, which failed: {exc}"
+                  self._record_failed_step(
+                      sweep, index, len(steps), tags, str(exc)
+                  )
+                  ok = False
+                  break
+              except RETRYABLE_TRANSPORT as exc:
+                  # Chunk N: a transient transport failure anywhere
+                  # inside a step's execution — the calls the
+                  # bounded retries don't cover (exports, device
+                  # writes, sim calls), or one that outlasted them —
+                  # is recorded as THIS step's failure, with the
+                  # transport problem named. It must never escape
+                  # as a bare fatal: the Dec 8 prune smoke run died
+                  # exactly that way (a raw ConnectionResetError,
+                  # no step rows, sweep state just "failed").
+                  self._record_failed_step(
+                      sweep, index, len(steps), tags,
+                      f"gateway {_transport_label(exc)} during the "
+                      f"{tags}-tag step's execution — a transient "
+                      f"transport failure; the step is recorded as "
+                      f"failed rather than aborting the sweep with "
+                      f"a raw transport error",
                   )
                   ok = False
                   break
@@ -678,13 +1012,19 @@ class SweepRunner:
               elif confirm_next:
                   break  # confirming step done (it passed — knee is soft)
           else:
-              sweep["leave_state"] = (
-                  f"simulator + gateway left at the last executed step "
-                  f"({steps[-1]} tags) — still configured and polling. "
-                  f"The simulator stays at the max configuration "
-                  f"({max_total} tags); the gateway is left gated to "
-                  f"the last step's devices."
-              )
+              if self.mode == "gate":
+                  sweep["leave_state"] = (
+                      f"simulator + gateway left at the last executed step "
+                      f"({steps[-1]} tags) — still configured and polling. "
+                      f"The simulator stays at the max configuration "
+                      f"({max_total} tags); the gateway is left gated to "
+                      f"the last step's devices."
+                  )
+              else:
+                  sweep["leave_state"] = (
+                      f"simulator + gateway left at the last executed step "
+                      f"({steps[-1]} tags) — still configured and polling."
+                  )
         if sweep["leave_state"] is None:
             last = sweep["steps"][-1]["total_tags"] if sweep["steps"] else None
             sweep["leave_state"] = (
@@ -704,6 +1044,34 @@ class SweepRunner:
             "headline": sweep["headline"],
         })
         return sweep, ok
+
+    def _record_failed_step(self, sweep: dict, index: int,
+                            total_steps: int, tags: int,
+                            reason: str) -> None:
+        """Append a failed step row for ``tags`` with ``reason``,
+        emit the step_completed progress snapshot, and set the
+        sweep's leave-state. Shared by the StepFailed path and
+        chunk N's transport-failure conversion, so both land in
+        the report identically."""
+        self.log(f"step {tags} tags: FAILED — {reason}")
+        row = {
+            "total_tags": tags,
+            "device_count": self.devices,
+            "mode": self.mode,
+            "status": "failed",
+            "failure_reason": reason,
+        }
+        sweep["steps"].append(row)
+        self._emit_progress({
+            "event": "step_completed",
+            "index": index,
+            "total_steps": total_steps,
+            "step": row,
+        })
+        sweep["leave_state"] = (
+            f"simulator + gateway left mid-setup for the "
+            f"{tags}-tag step, which failed: {reason}"
+        )
 
     # -- one-time preparation ---------------------------------------------------
     def _prepare(self, sweep: dict, steps: list[int]):
@@ -730,6 +1098,26 @@ class SweepRunner:
             sweep["aborted"] = {
                 "at_total_tags": steps[0] if steps else None,
                 "reason": str(exc),
+            }
+            sweep["leave_state"] = (
+                "the one-time max setup could not be completed; "
+                "the sweep aborted before the first step."
+            )
+            return "aborted"
+        except TRANSPORT_ERRORS as exc:
+            # Chunk N: a raw transport failure during the one-time
+            # setup (the real HttpClient converts these to
+            # TransportError, caught above — this clause covers
+            # unconverted call sites) is recorded as the setup's
+            # abort reason, never a bare fatal out of run().
+            reason = (
+                f"gateway {_transport_label(exc)} during the "
+                f"one-time max setup"
+            )
+            self.log(f"sweep aborted during one-time setup: {reason}")
+            sweep["aborted"] = {
+                "at_total_tags": steps[0] if steps else None,
+                "reason": reason,
             }
             sweep["leave_state"] = (
                 "the one-time max setup could not be completed; "
@@ -842,6 +1230,16 @@ class SweepRunner:
 
     # -- one step -------------------------------------------------------------
     def _run_step(self, total_tags: int) -> dict:
+        """Dispatch to the mode's step implementation. Both share
+        the helpers below (auth, trial guard, plan building, device
+        ensuring, sim reconfigure, import, stats reset, scan +
+        settle, measure); they differ in how the step's tag set is
+        established on the gateway."""
+        if self.mode == "prune":
+            return self._run_step_prune(total_tags)
+        return self._run_step_gate(total_tags)
+
+    def _run_step_gate(self, total_tags: int) -> dict:
         # 0. Auth first: a step that cannot write to the gateway must
         # fail before ANYTHING is changed (sim included).
         self._require_auth()
@@ -862,7 +1260,62 @@ class SweepRunner:
         # 5. Measure with the standard benchmark path; the report
         # is rescoped to this step's enabled subset.
         report = self._measure(total_tags)
-        return step_row(total_tags, enabled_count, report)
+        return step_row(total_tags, enabled_count, report, self.mode)
+
+    def _run_step_prune(self, total_tags: int) -> dict:
+        """One prune-mode step (chunk K sequence, restored by
+        chunk M): the gateway is fully re-set-up for exactly this
+        step's tag set, so the measurement is of a TRUE N-tag
+        gateway."""
+        # 0. Auth first: a step that cannot write to the gateway must
+        # fail before ANYTHING is changed (sim included).
+        self._require_auth()
+        # 1. Trial guard.
+        self._trial_guard()
+        # 2. Build the step plan locally (a read-only status read —
+        # the sim keeps running its previous configuration).
+        plan_folders, devices, provider = self._build_plan(total_tags)
+        # 3. PRUNE FIRST: disable stale tags against the gateway's
+        # current tree while the simulator still runs the previous
+        # configuration, so there is never a window where the
+        # gateway polls the old tag set against a smaller sim.
+        # Overwrite imports never remove a previous, larger step's
+        # tags, and the tags API has no delete route — the prune
+        # disables every enabled tag that isn't in this step's plan
+        # (export, diff, disable).
+        disabled = self._disable_stale_tags(plan_folders, provider)
+        # 4. Device resources on the gateway (clone-based).
+        self._ensure_devices(devices)
+        # 5. Reconfigure the simulator to the step plan, then read
+        # the tag folders back from the sim (cross-check of the
+        # locally built plan) for the import.
+        devices, provider = self._configure_sim(total_tags)
+        folders = self._fetch_tag_folders(devices)
+        # 6. Chunked tag import.
+        self._import_tags(devices, folders, provider)
+        # 7. Verify via a fresh export: the ENABLED tag count under
+        # the root must equal this step's plan exactly.
+        self._verify_tag_count(folders, provider)
+        # 8. If the prune disabled anything, restart the gateway and
+        # wait for readiness: the import updated the config store,
+        # but the running gateway keeps polling already-running
+        # disabled tags until it restarts (observed on Ignition
+        # 8.3.10 — see _restart_gateway). With nothing disabled
+        # there is nothing stale executing, so no restart.
+        if disabled > 0:
+            self._restart_gateway(disabled)
+        # 9. Reset the sim's counters — AFTER any restart, so the
+        # settle check below sees only clean steady-state traffic
+        # and errors (the error gate is meaningless against
+        # transition leftovers).
+        self._reset_sim_stats()
+        # 10. Scan trigger + settle + traffic/error confirmation.
+        self._scan_and_settle()
+        # 11. Measure with the standard benchmark path. No rescope:
+        # the sim runs THIS step's configuration, so the report
+        # already describes the step exactly.
+        report = self._measure(total_tags)
+        return step_row(total_tags, self.devices, report, self.mode)
 
     def _gate_devices(self, total_tags: int) -> int:
         """Set the device enable states for a step and verify
@@ -927,7 +1380,18 @@ class SweepRunner:
         return want
 
     def _trial_guard(self) -> None:
-        status, data = self.gateway.get(_TRIAL_PATH)
+        # The GET goes through the bounded transport retry (chunk
+        # N): at a step boundary right after a prune-mode gateway
+        # restart, a reset/refused connection here is the gateway
+        # still coming back, not a verdict on the trial clock. A
+        # transport failure that outlasts the retry budget fails
+        # the STEP (StepFailed) with the transport problem named;
+        # a reachable gateway with a bad clock still aborts the
+        # sweep (SweepError below), as before.
+        status, data = self._with_transport_retry(
+            "the trial guard check at step start",
+            lambda: self.gateway.get(_TRIAL_PATH),
+        )
         left = data.get("trialSecondsLeft") if isinstance(data, dict) else None
         if status != 200 or not isinstance(left, (int, float)):
             raise SweepError(
@@ -1186,9 +1650,222 @@ class SweepRunner:
                 )
         self.log(f"tags: imported {len(devices)} device chunk(s) clean")
 
+    # -- prune mode: stale-tag prune + verify + gateway restart -------------------
+    def _disable_stale_tags(self, folders, provider: str) -> int:
+        """The prune, "export, diff, disable": export the current
+        tree, diff it against this step's plan, and disable every
+        ENABLED tag that isn't in the plan by re-importing its
+        exported config with ``enabled=false`` (the tags API has
+        no delete route). ``collisionPolicy=Overwrite`` overwrites
+        the tags an import is given but never removes tags from a
+        previous, larger step — left enabled, those stale tags
+        keep polling registers the sim no longer has and flood the
+        step with exception responses (the live failure this
+        fixes). Returns the number of tags disabled.
+
+        Note the config/execution split the caller must handle:
+        this import updates the config STORE (a fresh export shows
+        the tags disabled), but the running gateway keeps EXECUTING
+        already-running disabled tags until it restarts — so the
+        return value drives the conditional gateway restart in
+        _run_step_prune. Tags already disabled are left exactly as
+        they are, and a later step whose plan includes them
+        re-enables them via its normal import (the sim's export
+        configs carry no ``enabled=false``)."""
+        plan_paths = {
+            f"{folder_name}/{tag['name']}"
+            for folder_name, folder in folders.items()
+            for tag in folder.get("tags") or []
+            if isinstance(tag, dict) and "name" in tag
+        }
+        current = self._export_tag_tree(provider)
+        stale = [
+            (path, current[path])
+            for path in sorted(current)
+            if path not in plan_paths and tag_is_enabled(current[path])
+        ]
+        if not stale:
+            self.log("tags: no stale enabled tags to disable")
+            return 0
+        nodes, folder_count = build_disable_import(stale)
+        status, data = self.gateway.post(
+            _IMPORT_PATH,
+            {"tags": nodes},
+            params={
+                "provider": provider,
+                "type": "json",
+                "collisionPolicy": "Overwrite",
+                "path": _TAG_ROOT,
+            },
+        )
+        failures = data.get("failureCount") if isinstance(data, dict) else None
+        successes = data.get("successCount") if isinstance(data, dict) else None
+        # Same counting convention as the step import: every tag
+        # and every folder in the payload counts as one success.
+        expected_successes = len(stale) + folder_count
+        if (
+            not (200 <= status < 300)
+            or failures != 0
+            or successes != expected_successes
+        ):
+            raise StepFailed(
+                f"stale-tag disable import: HTTP {status}, "
+                f"successCount={successes}, failureCount={failures} "
+                f"(expected {expected_successes}/0 for "
+                f"{len(stale)} stale tag(s))"
+            )
+        self.log(
+            f"tags: disabled {len(stale)} stale tag(s) not in this "
+            f"step's plan"
+        )
+        return len(stale)
+
+    def _count_enabled_tags(self, provider: str) -> int:
+        """Enabled tags under the root in a fresh export (disabled
+        tags don't poll, so they don't count toward the step's
+        tag set)."""
+        tree = self._export_tag_tree(provider)
+        return sum(1 for cfg in tree.values() if tag_is_enabled(cfg))
+
+    def _verify_tag_count(self, folders, provider: str) -> None:
+        """Post-import gate (prune mode): the ENABLED tag count
+        under the root (fresh export) must equal the step plan's
+        tag total. A mismatch fails the step loudly with both
+        counts — it means stale tags are still enabled despite
+        the prune, or an import landed somewhere else."""
+        expected = sum(len(f.get("tags") or []) for f in folders.values())
+        actual = self._count_enabled_tags(provider)
+        if actual != expected:
+            raise StepFailed(
+                f"gateway tag count mismatch after import: {actual} "
+                f"enabled tag(s) under [{provider}]{_TAG_ROOT}, "
+                f"expected {expected} — the enabled tag set is not "
+                f"exactly this step's plan (stale tags still "
+                f"enabled, or an import landed somewhere else); "
+                f"stopping"
+            )
+        self.log(
+            f"tags: verified {actual} enabled tag(s) under "
+            f"{_TAG_ROOT} — exactly the step plan"
+        )
+
+    def _restart_gateway(self, disabled_count: int) -> None:
+        """Restart the gateway after a prune that disabled tags,
+        and wait until it reports ready. The disable import updated
+        the config store, but — observed live on Ignition 8.3.10,
+        Dec 8 2026 — the running gateway KEEPS POLLING the
+        already-running disabled tags (~600 error req/s, a 75–95%
+        error rate, indefinitely); only a restart stops them, after
+        which the identical config polls with zero errors. Without
+        a configured restart command the step fails loudly here:
+        measuring anyway would record the stale tags' error flood
+        as this step's result."""
+        command = self.gateway_restart_cmd
+        if not command:
+            raise StepFailed(
+                f"the prune disabled {disabled_count} stale tag(s), "
+                f"and the gateway must be restarted before this step "
+                f"can be measured: tag imports update the config "
+                f"store but do NOT stop the gateway polling "
+                f"already-running disabled tags (observed on "
+                f"Ignition 8.3.10: the error flood continues until "
+                f"a restart). No gateway restart command is "
+                f"configured — set --gateway-restart-cmd (CLI) or "
+                f"GATEWAY_RESTART_CMD in the server's environment "
+                f"(dashboard) so the sweep can restart it; refusing "
+                f"to measure a contaminated step"
+            )
+        self.log(
+            f"gateway restart: the prune disabled {disabled_count} "
+            f"stale tag(s); running the restart command so the "
+            f"gateway stops polling them"
+        )
+        try:
+            exit_code = self.restart_runner(command)
+        except Exception as exc:
+            raise StepFailed(
+                f"gateway restart command could not be run "
+                f"({command!r}): {exc}"
+            )
+        if exit_code != 0:
+            raise StepFailed(
+                f"gateway restart command failed with exit code "
+                f"{exit_code} ({command!r}); the gateway may not "
+                f"have restarted, so the disabled tags may still "
+                f"be polling — refusing to measure this step"
+            )
+        self._wait_gateway_ready()
+
+    def _wait_gateway_ready(self) -> None:
+        """Poll StatusPing until the gateway reports RUNNING
+        (the health route the benchmark path already samples).
+        Connection failures — the whole transient transport
+        family, chunk N — and non-RUNNING states are retried
+        until the readiness timeout; then the step fails. A
+        gateway mid-restart resetting connections is the NORMAL
+        case here: RemoteDisconnected / ConnectionResetError
+        out of a poll must never abort the wait (the Dec 8 smoke
+        run died on exactly that, because only SweepError was
+        caught)."""
+        waited = 0.0
+        last = "no answer yet"
+        last_transport = None
+        while True:
+            try:
+                status, data = self.gateway.get(_PING_PATH)
+                state = data.get("state") if isinstance(data, dict) else None
+                if status == 200 and state == "RUNNING":
+                    self.log(
+                        f"gateway restart: StatusPing reports RUNNING "
+                        f"after {waited:.0f}s — gateway is ready"
+                    )
+                    return
+                last = f"HTTP {status}, state={state!r}"
+                last_transport = None
+            except SweepError as exc:
+                # Includes TransportError (the real HttpClient's
+                # converted transport failures).
+                last = str(exc)
+                last_transport = (
+                    exc if isinstance(exc, TransportError) else None
+                )
+            except TRANSPORT_ERRORS as exc:
+                # The raw family — what an unconverted client (or
+                # a test fake) raises when the peer resets the
+                # connection mid-response.
+                last = str(exc)
+                last_transport = exc
+            if waited >= self.restart_ready_timeout:
+                if last_transport is not None:
+                    raise StepFailed(
+                        f"gateway {_transport_label(last_transport)} "
+                        f"during the readiness wait after restart — "
+                        f"the gateway did not become ready within "
+                        f"{self.restart_ready_timeout:.0f}s (StatusPing "
+                        f"never reported RUNNING); refusing to "
+                        f"measure this step"
+                    ) from last_transport
+                raise StepFailed(
+                    f"gateway did not become ready within "
+                    f"{self.restart_ready_timeout:.0f}s after the "
+                    f"restart command (last StatusPing result: "
+                    f"{last}); refusing to measure this step"
+                )
+            self._sleep(self.restart_poll_interval)
+            waited += self.restart_poll_interval
+
     # -- scan + settle + traffic --------------------------------------------------
     def _scan_and_settle(self) -> None:
-        status, data = self.gateway.post(_SCAN_PATH)
+        # The scan trigger is the first gateway write after a
+        # possible restart + readiness wait, so it gets the
+        # bounded transport retry (chunk N): a connection the
+        # gateway resets just after reporting RUNNING is retried,
+        # and only a failure that outlasts the budget fails the
+        # step — with the transport problem named.
+        status, data = self._with_transport_retry(
+            "the scan trigger",
+            lambda: self.gateway.post(_SCAN_PATH),
+        )
         if not (200 <= status < 300):
             raise StepFailed(f"POST {_SCAN_PATH} returned HTTP {status}: {data}")
         self._sleep(self.settle_seconds)
@@ -1215,13 +1892,17 @@ class SweepRunner:
             if isinstance(r2, (int, float)) and r2 > 0 else 0.0
         )
         if errors > 0 or share > ERROR_SHARE_LIMIT_PCT:
+            hint = (
+                "stale tags from a larger configuration?"
+                if self.mode == "prune" else
+                "a tag tree that doesn't match the gated device set?"
+            )
             raise StepFailed(
                 f"gateway reported {errors:g} error(s) in {r2} "
                 f"request(s) during settle ({share:.3f}% errors) — "
                 f"tag/register mismatch suspected: the gateway is "
                 f"polling tags the simulator has no registers for "
-                f"(a tag tree that doesn't match the gated device "
-                f"set?) or the reverse; stopping"
+                f"({hint}) or the reverse; stopping"
             )
         if not (isinstance(r2, (int, float)) and r2 > 0
                 and isinstance(r1, (int, float)) and r2 > r1):
@@ -1250,6 +1931,10 @@ class SweepRunner:
             raise StepFailed(f"measurement failed: {exc}")
         except SystemExit as exc:  # benchmark._http on a vanished sim
             raise StepFailed(f"measurement failed: {exc}")
+        if self.mode == "prune":
+            # The sim runs this step's own configuration in prune
+            # mode, so the report already describes the step.
+            return report
         return self._rescope_report(report, total_tags)
 
     def _rescope_report(self, report: dict, total_tags: int) -> dict:
@@ -1357,8 +2042,11 @@ def _name_scheme(devices: dict) -> tuple[str, int]:
     return match.group(1), int(match.group(2))
 
 
-def step_row(total_tags: int, device_count: int, report: dict) -> dict:
-    """The sweep's per-step summary row from a benchmark report."""
+def step_row(total_tags: int, device_count: int, report: dict,
+             mode: str = "gate") -> dict:
+    """The sweep's per-step summary row from a benchmark report.
+    ``mode`` is the sweep mode that produced the step — recorded
+    on every row so a saved report is self-describing."""
     profile = report.get("profile") or {}
     derived = report.get("derived") or {}
     totals = (report.get("results") or {}).get("totals") or {}
@@ -1368,6 +2056,7 @@ def step_row(total_tags: int, device_count: int, report: dict) -> dict:
     return {
         "total_tags": total_tags,
         "device_count": device_count,
+        "mode": mode,
         "status": "measured",
         "demand_values_per_sec": round(vpc * 1000.0 / rate_ms, 2) if vpc else 0.0,
         "values_read_per_sec": derived.get("values_read_per_sec"),
@@ -1491,11 +2180,14 @@ def _fmt(value, digits: int = 2) -> str:
 def render_sweep_markdown(sweep: dict) -> str:
     profile = sweep["profile"]
     headline = sweep.get("headline") or {}
+    mode = profile.get("mode") or "gate"
     lines = [
         f"# Modbus Stress Capacity Sweep — {sweep['label']}",
         "",
         f"Generated: {sweep['generated_at']}  ",
         f"Sweep version: {sweep['sweep_version']}",
+        "",
+        f"**Mode: {mode}** — {MODE_MEANINGS.get(mode, '')}",
         "",
         "## Headline",
         "",
@@ -1519,9 +2211,20 @@ def render_sweep_markdown(sweep: dict) -> str:
         "",
         "| Setting | Value |",
         "|---|---|",
+        f"| Mode | {mode} |",
         f"| Devices | {_fmt(profile['device_count'])} |",
-        f"| Max configuration | {_fmt(profile.get('max_total_tags'))} tags "
-        f"({_fmt(profile.get('per_device_tags'))} per device, device-gated) |",
+    ]
+    if mode == "prune":
+        lines.append(
+            f"| Gateway restart command | "
+            f"{'configured' if profile.get('gateway_restart_cmd_configured') else 'not configured'} |"
+        )
+    else:
+        lines.append(
+            f"| Max configuration | {_fmt(profile.get('max_total_tags'))} tags "
+            f"({_fmt(profile.get('per_device_tags'))} per device, device-gated) |"
+        )
+    lines += [
         f"| Tag group | {profile['tag_group']} "
         f"({_fmt(profile['tag_group_rate_ms'])} ms) |",
         f"| Efficiency threshold | {_fmt(profile['threshold_pct'])}% |",
@@ -1571,6 +2274,11 @@ def render_sweep_markdown(sweep: dict) -> str:
         "number (same steps, same threshold) for an apples-to-apples "
         "verdict.",
         "",
+        "Modes are not interchangeable: a prune-mode sweep and a "
+        "gate-mode sweep of the same gateway produce different "
+        "numbers (gate reads low at small steps by design — see "
+        "Mode above). Compare like with like.",
+        "",
         f"Leave-state: {sweep.get('leave_state') or '—'}",
         "",
     ]
@@ -1594,11 +2302,19 @@ def save_sweep(sweep: dict, out_dir) -> tuple[Path, Path]:
 
 
 def dry_plan_lines(args, steps: list[int]) -> list[str]:
+    """The --dry-plan rendering for the run's mode."""
+    if getattr(args, "mode", "gate") == "prune":
+        return _dry_plan_lines_prune(args, steps)
+    return _dry_plan_lines_gate(args, steps)
+
+
+def _dry_plan_lines_gate(args, steps: list[int]) -> list[str]:
     rate_ms = dict(TAG_GROUPS).get(args.tag_group, 1000)
     max_total = max(steps)
     per_device = max_total // args.devices
     lines = [
         f"Capacity sweep plan — {len(steps)} step(s), no changes will be made",
+        f"  mode:       gate — {MODE_MEANINGS['gate']}",
         f"  simulator:  {args.sim} (reconfigured ONCE to the max "
         f"configuration, {max_total:,} tags)",
         f"  gateway:    {args.gateway_url} (Stress devices + StressSim tags only)",
@@ -1641,6 +2357,65 @@ def dry_plan_lines(args, steps: list[int]) -> list[str]:
     return lines
 
 
+def _dry_plan_lines_prune(args, steps: list[int]) -> list[str]:
+    rate_ms = dict(TAG_GROUPS).get(args.tag_group, 1000)
+    restart_configured = bool(
+        getattr(args, "gateway_restart_cmd", None)
+        or os.environ.get("GATEWAY_RESTART_CMD")
+    )
+    lines = [
+        f"Capacity sweep plan — {len(steps)} step(s), no changes will be made",
+        f"  mode:       prune — {MODE_MEANINGS['prune']}",
+        f"  simulator:  {args.sim} (reconfigured per step)",
+        f"  gateway:    {args.gateway_url} (Stress devices + StressSim tags only)",
+        f"  devices:    {args.devices} per step, tag group {args.tag_group} "
+        f"({rate_ms} ms), threshold {args.threshold:g}% efficiency",
+        f"  per step:   trial guard (>= settle {args.settle_seconds:g}s + "
+        f"measure {args.step_duration:g}s + {TRIAL_MARGIN_S}s margin), "
+        f"prune (export the {_TAG_ROOT} tree, disable tags not in "
+        f"the step plan) while the sim still runs the previous "
+        f"configuration, clone/create devices, PUT sim config, "
+        f"import tags per device, verify the enabled tag count via "
+        f"export, restart the gateway if the prune disabled any "
+        f"tags, reset sim stats, scan, settle (zero-error gate), "
+        f"measure {args.step_duration:g}s",
+        "  prune:      export the current tree, disable tags not in "
+        "the step plan (the 8.3 tags API is export/import only — "
+        "there is no delete route), so stale tags cannot poll or "
+        "contaminate the step (Overwrite alone never removes them)",
+    ]
+    if restart_configured:
+        lines.append(
+            "  restart:    gateway restart command configured — run "
+            "after any step whose prune disabled tags, then wait "
+            "for StatusPing RUNNING (imports alone do not stop the "
+            "gateway polling already-running disabled tags)"
+        )
+    else:
+        lines.append(
+            "  restart:    gateway restart command NOT configured — "
+            "a step whose prune disables tags will fail loudly "
+            "rather than measure a contaminated step; set "
+            "--gateway-restart-cmd or GATEWAY_RESTART_CMD"
+        )
+    lines.append("  steps:")
+    for tags in steps:
+        demand = tags * 1000.0 / rate_ms
+        lines.append(
+            f"    - {tags:,} tags across {args.devices} devices "
+            f"(demand ≈ {demand:,.0f} tag updates/s)"
+        )
+    lines += [
+        "  stop rule:  run while efficiency >= threshold; after the "
+        "first step below it, run exactly one more step to confirm "
+        "the knee, then stop",
+        "  auth:       GATEWAY_COOKIE + GATEWAY_CSRF_TOKEN must be in "
+        "the environment (checked per step, before any change)",
+        "  leave-state: sim + gateway stay at the last executed step",
+    ]
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1650,11 +2425,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="modbus_stress.sweep",
         description="Capacity sweep: step the tag count upward at a "
-                    "fixed tag-group rate by enabling whole devices "
-                    "against one max configuration (device gating), "
-                    "and report the max sustainable values/sec "
-                    "at/above the efficiency threshold.",
+                    "fixed tag-group rate and report the max "
+                    "sustainable values/sec at/above the efficiency "
+                    "threshold. Two modes: gate (device gating "
+                    "against one max configuration — quick checks) "
+                    "and prune (per-step tag prune + conditional "
+                    "gateway restart — official numbers).",
     )
+    p.add_argument("--mode", default="gate",
+                   help="sweep mode: gate (default — enable whole "
+                        "devices against one max configuration; "
+                        "quick checks) or prune (fully re-set-up "
+                        "each step: prune the tag tree to the step, "
+                        "import, verify, restart the gateway when "
+                        "the prune disabled tags; official numbers)")
     p.add_argument("--sim", default="http://127.0.0.1:8080",
                    help="simulator base URL (default http://127.0.0.1:8080)")
     p.add_argument("--gateway-url", required=True,
@@ -1687,6 +2471,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="explicit gateway process pid to sample")
     p.add_argument("--gateway-sample-interval", type=float, default=2.0,
                    help="gateway sampling interval in seconds (default 2)")
+    p.add_argument("--gateway-restart-cmd", default=None,
+                   help="prune mode only: shell command that restarts "
+                        "the gateway on this host (e.g. 'docker restart "
+                        "ignition-gateway' or a systemctl line); run "
+                        "after any step whose prune disabled tags — "
+                        "imports alone do not stop the gateway "
+                        "polling already-running disabled tags. "
+                        "Defaults to the GATEWAY_RESTART_CMD "
+                        "environment variable; a step that needs a "
+                        "restart without one fails loudly")
     p.add_argument("--out", default="reports",
                    help="output directory for the sweep report "
                         "(default reports/)")
@@ -1707,8 +2501,12 @@ def main(argv=None) -> int:
         print("error: --devices must be >= 1", file=sys.stderr)
         return 2
     try:
+        args.mode = validate_mode(args.mode)
         steps = parse_steps(args.steps, args.devices)
-        validate_step_ladder(steps, args.devices)
+        if args.mode == "gate":
+            # The whole-device ladder rule is gate mode's only;
+            # prune steps are arbitrary totals.
+            validate_step_ladder(steps, args.devices)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1731,10 +2529,11 @@ def main(argv=None) -> int:
         sim_url=args.sim, gateway_url=args.gateway_url,
         devices=args.devices, tag_group=args.tag_group,
         step_duration=args.step_duration, settle_seconds=args.settle_seconds,
-        threshold=args.threshold, label=args.label,
+        threshold=args.threshold, label=args.label, mode=args.mode,
         gateway_process=args.gateway_process, gateway_pid=args.gateway_pid,
         gateway_sample_interval=args.gateway_sample_interval,
         env=env,
+        gateway_restart_cmd=args.gateway_restart_cmd,
     )
     sweep, ok = runner.run(steps)
     json_path, md_path = save_sweep(sweep, args.out)

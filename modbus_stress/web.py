@@ -89,6 +89,18 @@ def validate_sweep_body(body: dict, default_gateway_url: str | None):
     if not isinstance(body, dict):
         return None, "sweep body must be a JSON object"
 
+    # Sweep mode (chunk M): "gate" (default, device gating — quick
+    # checks) or "prune" (per-step tag prune + conditional gateway
+    # restart — official numbers). Validated by the sweep module's
+    # own validate_mode, like the CLI and the runner.
+    mode_raw = body.get("mode", "gate")
+    if not isinstance(mode_raw, str):
+        return None, "mode must be a string"
+    try:
+        mode = sweep_mod.validate_mode(mode_raw)
+    except ValueError as exc:
+        return None, str(exc)
+
     devices = body.get("devices", 50)
     if isinstance(devices, bool) or not isinstance(devices, int) or devices < 1:
         return None, "devices must be a positive integer"
@@ -106,7 +118,12 @@ def validate_sweep_body(body: dict, default_gateway_url: str | None):
         return None, "steps must be a comma-separated string or a list of integers"
     try:
         steps = sweep_mod.parse_steps(steps_text, devices)
-        per_device_tags = sweep_mod.validate_step_ladder(steps, devices)
+        # The whole-device ladder rule is gate mode's only; prune
+        # steps are arbitrary totals and skip it entirely.
+        per_device_tags = (
+            sweep_mod.validate_step_ladder(steps, devices)
+            if mode == "gate" else None
+        )
     except ValueError as exc:
         return None, str(exc)
 
@@ -145,7 +162,7 @@ def validate_sweep_body(body: dict, default_gateway_url: str | None):
     if gateway_url is not None and not isinstance(gateway_url, str):
         return None, "gateway_url must be a string"
 
-    return {
+    config = {
         "steps": steps,
         "devices": devices,
         "tag_group": tag_group,
@@ -154,12 +171,30 @@ def validate_sweep_body(body: dict, default_gateway_url: str | None):
         "settle_seconds": settle_seconds,
         "label": label,
         "gateway_url": gateway_url,
-        # Device gating (chunk L): the sweep's maximum
-        # configuration and its whole-device granularity, recorded
-        # in the status config alongside the run's own fields.
+        # The sweep mode (chunk M), recorded in the status config
+        # alongside the run's own fields.
+        "mode": mode,
+        # The sweep's maximum configuration (the largest step).
+        # per_device_tags is the whole-device granularity — a
+        # gate-mode concept; it is None in prune mode, whose steps
+        # are arbitrary totals.
         "max_total": steps[-1],
         "per_device_tags": per_device_tags,
-    }, None
+    }
+    if mode == "prune":
+        # Optional gateway restart command (chunk K plumbing,
+        # prune mode only): run by the sweep after a step whose
+        # prune disabled tags. Blank means omitted — the server's
+        # GATEWAY_RESTART_CMD env var is then the default. In gate
+        # mode the field is not part of the contract and is
+        # ignored entirely.
+        restart_cmd = body.get("gateway_restart_cmd")
+        if restart_cmd is not None:
+            if not isinstance(restart_cmd, str):
+                return None, "gateway_restart_cmd must be a string"
+            restart_cmd = restart_cmd.strip() or None
+        config["gateway_restart_cmd"] = restart_cmd
+    return config, None
 
 
 def _strip_step_row(row: dict) -> dict:
@@ -179,7 +214,11 @@ class SweepControl:
     this store through the runner's progress callback. Gateway
     credentials are read from the server process's environment at
     start time — they are never accepted from the request body
-    and never stored in the status.
+    and never stored in the status. The gateway restart command
+    (prune mode, chunk K/M) may come from the request body or the
+    server env, but it is likewise never stored in the status:
+    snapshots carry only the ``gateway_restart_cmd_configured``
+    bool.
     """
 
     def __init__(self, server, runner_factory=None):
@@ -189,6 +228,11 @@ class SweepControl:
         self._thread: threading.Thread | None = None
         self._stop_event: threading.Event | None = None
         self._status = self._idle_status()
+        # Whether the current/last run had a gateway restart command
+        # (body field or server env). The command itself is never
+        # stored in the status — it can embed host details — only
+        # this bool is ever exposed (see snapshot()).
+        self._restart_cmd_configured = False
 
     @staticmethod
     def _idle_status() -> dict:
@@ -209,6 +253,10 @@ class SweepControl:
             os.environ.get("GATEWAY_CSRF_TOKEN")
         )
 
+    @staticmethod
+    def restart_cmd_configured() -> bool:
+        return bool(os.environ.get("GATEWAY_RESTART_CMD"))
+
     def is_running(self) -> bool:
         with self._lock:
             return self._status["state"] == "running"
@@ -216,9 +264,17 @@ class SweepControl:
     def snapshot(self) -> dict:
         with self._lock:
             status = copy.deepcopy(self._status)
+            run_configured = self._restart_cmd_configured
         return {
             "available": True,
             "auth_configured": self.auth_configured(),
+            # A restart command is usable (by a prune-mode sweep)
+            # when the server env has one or the current/last run
+            # supplied one. The command string itself is never
+            # exposed here.
+            "gateway_restart_cmd_configured": (
+                self.restart_cmd_configured() or run_configured
+            ),
             **status,
         }
 
@@ -229,9 +285,18 @@ class SweepControl:
             if self._status["state"] == "running":
                 return False, "a sweep is already running"
             self._stop_event = threading.Event()
+            self._restart_cmd_configured = bool(
+                config.get("gateway_restart_cmd")
+            ) or self.restart_cmd_configured()
+            # The status copy of the config omits the restart
+            # command: snapshots must never echo it back.
+            display_config = {
+                k: v for k, v in config.items()
+                if k != "gateway_restart_cmd"
+            }
             self._status = {
                 "state": "running",
-                "config": copy.deepcopy(config),
+                "config": copy.deepcopy(display_config),
                 "current_step": None,
                 "steps": [],
                 "headline": None,
@@ -293,7 +358,18 @@ class SweepControl:
                 settle_seconds=config["settle_seconds"],
                 threshold=config["threshold"],
                 label=config["label"],
+                mode=config.get("mode", "gate"),
                 env=os.environ,
+                # Prune mode's restart command: the run's own field
+                # wins; the server env (GATEWAY_RESTART_CMD) is the
+                # default. The runner also falls back to the env
+                # itself — passing it explicitly keeps the effective
+                # value in one place. Inert in gate mode.
+                gateway_restart_cmd=(
+                    config.get("gateway_restart_cmd")
+                    or os.environ.get("GATEWAY_RESTART_CMD")
+                    or None
+                ),
                 stop_event=stop_event,
                 progress=self._on_progress,
                 log=lambda *args: None,
@@ -431,18 +507,25 @@ __GATEWAY_CARD__
 <div class="card">
   <h2>Capacity sweep</h2>
   <p class="muted">Step the tag count upward at a fixed tag-group rate
-  and report the max sustainable values/s (docs/SETUP.md §7). The
-  gateway tag tree is built once at the largest step; each step then
-  enables only the devices it needs (device gating — steps are whole
-  devices, so every step must be a multiple of the per-device tag
-  count). The sweep drives this server's own API and the gateway's;
-  it only touches Stress devices and the StressSim tag tree.</p>
+  and report the max sustainable values/s (docs/SETUP.md §7). Two
+  modes: <b>Gate</b> — quick checks; the tag tree is built once at
+  the largest step and each step enables only the devices it needs
+  (steps are whole devices, so every step must be a multiple of the
+  per-device tag count; low steps read pessimistically). <b>Prune</b>
+  — official numbers; every step prunes the tag tree to exactly its
+  own tags, so the gateway measured is a true N-tag gateway. The
+  sweep drives this server's own API and the gateway's; it only
+  touches Stress devices and the StressSim tag tree.</p>
   <p id="sweepauth" class="muted" style="display:none">Gateway auth not
   configured — set GATEWAY_COOKIE and GATEWAY_CSRF_TOKEN in the server's
   environment</p>
   <form id="sweepform">
     <label>Steps (tags) <input type="text" id="sweep_steps" value="10000,25000,50000,100000,250000"></label><br>
     <label>Devices <input type="number" id="sweep_devices" min="1" value="50"></label><br>
+    <label>Mode <select id="sweep_mode">
+      <option value="gate" selected>Gate — quick check</option>
+      <option value="prune">Prune — official numbers</option>
+    </select></label><br>
     <label>Tag group <select id="sweep_tag_group">
       <option>Stress_100ms</option>
       <option selected>Stress_250ms</option>
@@ -454,6 +537,14 @@ __GATEWAY_CARD__
     <label>Settle (s) <input type="number" id="sweep_settle" min="0" step="any" value="20"></label><br>
     <label>Label <input type="text" id="sweep_label" value="sweep"></label><br>
     <label>Gateway URL <input type="text" id="sweep_gateway_url" placeholder="blank = server default"></label><br>
+    <div id="sweep_restart_row" style="display:none">
+      <label>Gateway restart command <input type="text" id="sweep_gateway_restart_cmd" placeholder="optional — e.g. docker restart ignition-gateway"></label><br>
+      <p class="muted">Prune mode only: the restart command runs on this
+      server's host after any step whose prune disabled stale tags —
+      imports alone do not stop the gateway polling already-running
+      disabled tags (docs/SETUP.md §7). Leave blank to use the server's
+      GATEWAY_RESTART_CMD when set.</p>
+    </div>
     <p>
       <button type="submit" id="btn-sweep-start">Start sweep</button>
       <button type="button" id="btn-sweep-stop" class="stop">Stop sweep</button>
@@ -616,9 +707,23 @@ async function viewReport(id) {
 document.getElementById('btn-reports').addEventListener('click', loadReports);
 loadReports();
 let sweepTimer = null;
+function sweepModeChanged() {
+  // The gateway restart command only applies to prune mode.
+  const mode = document.getElementById('sweep_mode').value;
+  document.getElementById('sweep_restart_row').style.display =
+    mode === 'prune' ? '' : 'none';
+}
+document.getElementById('sweep_mode').addEventListener('change', sweepModeChanged);
+sweepModeChanged();
 function renderSweep(d) {
   document.getElementById('sweepauth').style.display =
     d.auth_configured ? 'none' : '';
+  // Never prefill the server's own restart command into the page —
+  // just note that one is configured (the value stays server-side).
+  document.getElementById('sweep_gateway_restart_cmd').placeholder =
+    d.gateway_restart_cmd_configured
+      ? 'configured on server — leave blank to use it'
+      : 'optional — e.g. docker restart ignition-gateway';
   document.getElementById('btn-sweep-start').disabled =
     !d.auth_configured || d.state === 'running';
   document.getElementById('btn-sweep-stop').disabled = d.state !== 'running';
@@ -663,6 +768,7 @@ document.getElementById('sweepform').addEventListener('submit', async (e) => {
   const body = {
     steps: document.getElementById('sweep_steps').value,
     devices: parseInt(document.getElementById('sweep_devices').value, 10),
+    mode: document.getElementById('sweep_mode').value,
     tag_group: document.getElementById('sweep_tag_group').value,
     threshold: parseFloat(document.getElementById('sweep_threshold').value),
     step_duration: parseFloat(document.getElementById('sweep_step_duration').value),
@@ -670,6 +776,11 @@ document.getElementById('sweepform').addEventListener('submit', async (e) => {
     label: document.getElementById('sweep_label').value,
   };
   if (gwUrl) body.gateway_url = gwUrl;
+  if (body.mode === 'prune') {
+    const restartCmd =
+      document.getElementById('sweep_gateway_restart_cmd').value.trim();
+    if (restartCmd) body.gateway_restart_cmd = restartCmd;
+  }
   try {
     renderSweep(await api('POST', '/api/sweep/start', body));
     sweepEnsurePolling();

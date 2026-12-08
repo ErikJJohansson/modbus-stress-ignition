@@ -1,6 +1,8 @@
 """Tests for the capacity sweep (modbus_stress.sweep) — chunk I
-originally, reworked for chunk L's device gating (which replaced
-the chunk I/K per-step tag prune + gateway restart).
+originally, reworked for chunk L's device gating, then chunk M's
+dual mode: the gate tests stay as the default mode, and the chunk
+K prune + gateway-restart tests are restored as mode-scoped
+classes (TestPruneMode, TestGatewayRestart, TestModeDispatch).
 
 All network is faked: FakeSim and FakeGateway implement the same
 request() interface as sweep.HttpClient and record every call, so
@@ -9,11 +11,13 @@ measurement step is a scripted fake benchmark.measure. Stdlib
 unittest only — nothing here touches a real gateway or simulator.
 """
 import copy
+import http.client
 import io
 import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -173,6 +177,14 @@ class FakeGateway:
         self.timeline = None  # optional shared event log (see FakeSim)
         self.devices = {}  # name -> resource dict
         self.trial_seconds = trial_seconds
+        # StatusPing scripting (prune-mode readiness polls): entries
+        # are consumed one per GET /StatusPing — "RUNNING"/other
+        # state strings answer 200 with that state, "error" raises
+        # SweepError (connection refused mid-restart), an int
+        # answers with that HTTP status. When the script runs out,
+        # ping_default answers.
+        self.ping_script = []
+        self.ping_default = "RUNNING"
         # Device names whose resource PUTs report success but are
         # silently dropped (not stored) — simulates a gateway that
         # doesn't apply a gating write, for the verification test.
@@ -279,6 +291,16 @@ class FakeGateway:
         self.calls.append((method, path, copy.deepcopy(body), params))
         if self.timeline is not None:
             self.timeline.append((method, path))
+        if method == "GET" and path == sweep._PING_PATH:
+            outcome = (
+                self.ping_script.pop(0) if self.ping_script
+                else self.ping_default
+            )
+            if outcome == "error":
+                raise sweep.SweepError("connection refused (restarting)")
+            if isinstance(outcome, int):
+                return outcome, None
+            return 200, {"state": outcome}
         if method == "GET" and path == "/data/api/v1/trial":
             return 200, {"trialSecondsLeft": self.trial_seconds,
                          "licenseMode": "Trial"}
@@ -398,6 +420,40 @@ def make_runner(sim, gateway, measure, **overrides):
     return sweep.SweepRunner(sim, gateway, **kwargs)
 
 
+def make_restart_runner(exit_code=0, timeline=None):
+    """A fake gateway-restart callable: records the commands it was
+    asked to run, optionally appends ("RESTART", cmd) to a shared
+    timeline, and returns the scripted exit code."""
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        if timeline is not None:
+            timeline.append(("RESTART", cmd))
+        return exit_code
+
+    run.calls = calls
+    return run
+
+
+def _import_bodies_with_disabled(gw):
+    """Import-call bodies (in call order) that carry at least one
+    enabled=false tag — i.e. stale-tag disable imports (the prune
+    machinery; gate mode must never produce one)."""
+    bodies = []
+    for method, path, body, _params in gw.calls:
+        if method != "POST" or path != sweep._IMPORT_PATH:
+            continue
+        names = {
+            cfg["name"]
+            for _p, cfg in sweep.walk_export_tree((body or {}).get("tags") or [])
+            if cfg.get("enabled") is False
+        }
+        if names:
+            bodies.append((body, names))
+    return bodies
+
+
 def climbing_stats(steps):
     """Enough strictly-climbing request counts for ``steps`` steps
     (two samples per step)."""
@@ -503,6 +559,75 @@ class TestDryPlan(unittest.TestCase):
             ])
         self.assertEqual(rc, 2)
         self.assertIn("banana", err.getvalue())
+
+    def test_dry_plan_shows_gate_mode(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--steps", "100,50", "--devices", "2", "--dry-plan",
+            ])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("mode:", text)
+        self.assertIn("gate", text)
+
+    def test_dry_plan_prune_describes_prune_and_unconfigured_restart(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--mode", "prune",
+                "--steps", "100", "--devices", "2", "--dry-plan",
+            ])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("mode:", text)
+        self.assertIn("prune", text)
+        self.assertIn("restart", text)
+        # no restart command configured (flag unset, env unset):
+        # the plan says so, so the operator isn't surprised mid-run
+        self.assertIn("NOT configured", text)
+
+    def test_dry_plan_prune_restart_configured_without_echoing_it(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--mode", "prune",
+                "--steps", "100", "--devices", "2", "--dry-plan",
+                "--gateway-restart-cmd", "docker restart secret-gw",
+            ])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        # the plan shows WHETHER a restart command is configured,
+        # never the command itself
+        self.assertIn("restart command configured", text)
+        self.assertNotIn("secret-gw", text)
+
+    def test_dry_plan_prune_ignores_gate_granularity(self):
+        # max 250 across 2 devices -> gate granularity 125; the
+        # 100-tag step is un-gateable but perfectly valid for prune
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--mode", "prune",
+                "--steps", "100,250", "--devices", "2", "--dry-plan",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertIn("250 tags", out.getvalue())
+
+    def test_unknown_mode_exits_2(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--mode", "bogus", "--dry-plan",
+            ])
+        self.assertEqual(rc, 2)
+        self.assertIn("mode", err.getvalue())
+        self.assertIn("bogus", err.getvalue())
 
 
 # ---------------------------------------------------------------------------
@@ -799,6 +924,27 @@ class TestExportParsing(unittest.TestCase):
         self.assertFalse(sweep.tag_is_enabled(parsed["A/Shallow"]))
         self.assertTrue(sweep.tag_is_enabled(parsed["A/B/Deep"]))
         self.assertEqual(sweep.count_tree(parsed), (2, 1))
+        # the prune's disable payload preserves the nesting (A > B > Deep)
+        nodes, folder_count = sweep.build_disable_import(
+            [("A/B/Deep", parsed["A/B/Deep"])]
+        )
+        self.assertEqual(folder_count, 2)
+        self.assertEqual(nodes[0]["name"], "A")
+        inner = nodes[0]["tags"][0]
+        self.assertEqual(inner["name"], "B")
+        deep = inner["tags"][0]
+        self.assertEqual(deep["name"], "Deep")
+        self.assertIs(deep["enabled"], False)
+        self.assertEqual(deep["valueSource"], "opc")  # config preserved
+
+    def test_root_level_stale_tag_disable_payload(self):
+        nodes, folder_count = sweep.build_disable_import(
+            [("Loose", {"name": "Loose", "tagType": "AtomicTag"})]
+        )
+        self.assertEqual(folder_count, 0)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0]["name"], "Loose")
+        self.assertIs(nodes[0]["enabled"], False)
 
     def test_tag_is_enabled_semantics(self):
         self.assertTrue(sweep.tag_is_enabled({}))
@@ -1142,6 +1288,477 @@ class TestDeviceGating(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Prune mode (chunk K, restored by chunk M): per-step "export,
+# diff, disable" prune + export-based count verification + the
+# settle error gate. The 8.3 tags surface is export/import only;
+# there is no delete or browse route.
+# ---------------------------------------------------------------------------
+
+
+class TestPruneMode(unittest.TestCase):
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def _planned_tag_paths(self, total_tags=6):
+        return _planned_tag_paths(total_tags, devices=2)
+
+    def test_stale_tags_disabled_to_exact_step_set(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        # leftovers of a previous, larger configuration: extra tags
+        # in a live folder, a whole stale device folder, and one
+        # stale tag that is ALREADY disabled (must be left alone)
+        gw.add_stale_tags("Stress01", ["Stale_A", "Stale_B"])
+        gw.add_stale_tags("StressOld", ["Legacy_1", "Legacy_2", "Legacy_3"])
+        gw.add_stale_tags("Stress01", ["Old_Disabled"], enabled=False)
+        restart = make_restart_runner()
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]), mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        _report, ok = runner.run([6])
+        self.assertTrue(ok)
+        # the prune disabled tags, so the gateway was restarted once
+        # (imports alone don't stop disabled tags polling)
+        self.assertEqual(restart.calls, ["fake-restart"])
+        # the ENABLED tag set is now EXACTLY the step plan...
+        self.assertEqual(gw.enabled_tag_paths(), self._planned_tag_paths(6))
+        # ...the stale tags are still stored, just disabled...
+        for folder, name in (("Stress01", "Stale_A"),
+                             ("StressOld", "Legacy_2")):
+            self.assertIs(gw.tag_config(folder, name)["enabled"], False)
+        # ...and the already-disabled tag was not touched
+        self.assertIs(
+            gw.tag_config("Stress01", "Old_Disabled")["enabled"], False)
+        # exactly one disable import, carrying exactly the stale
+        # ENABLED tags (not Old_Disabled, not plan tags), with the
+        # exported configs preserved apart from enabled=false
+        disables = _import_bodies_with_disabled(gw)
+        self.assertEqual(len(disables), 1)
+        body, names = disables[0]
+        self.assertEqual(
+            names,
+            {"Stale_A", "Stale_B", "Legacy_1", "Legacy_2", "Legacy_3"},
+        )
+        stale_a = next(
+            cfg for _p, cfg in sweep.walk_export_tree(body["tags"])
+            if cfg["name"] == "Stale_A"
+        )
+        self.assertIn("opcItemPath", stale_a)
+        self.assertIs(stale_a["enabled"], False)
+        # ordering: an export came first, the disable import landed
+        # before the scan (and therefore before the measurement)
+        sequence = [(c[0], c[1]) for c in gw.calls]
+        disable_idx = next(
+            i for i, c in enumerate(gw.calls)
+            if c[0] == "POST" and c[1] == sweep._IMPORT_PATH
+            and c[2] is body
+        )
+        self.assertLess(
+            sequence.index(("GET", sweep._EXPORT_PATH)), disable_idx)
+        self.assertLess(
+            disable_idx, sequence.index(("POST", sweep._SCAN_PATH)))
+
+    def test_ascending_step_reenables_and_disables_nothing_new(self):
+        sim = FakeSim(stats_series=climbing_stats(2))
+        gw = self._gateway()
+        # tags that belong to the 12-tag plan only: stale (and so
+        # disabled) at the 6-tag step, plan members at the 12 step
+        gw.add_stale_tags("Stress01", ["Stress01_Coil_0004"])
+        gw.add_stale_tags("Stress02", ["Stress02_Coil_0004"])
+        measure = make_measure([(100, 4000), (100, 4000)])
+        restart = make_restart_runner()
+        runner = make_runner(
+            sim, gw, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        _report, ok = runner.run([6, 12])
+        self.assertTrue(ok)
+        self.assertEqual(len(measure.calls), 2)
+        # step 1's prune disabled 2 tags -> one restart; step 2's
+        # prune disabled nothing -> no second restart
+        self.assertEqual(restart.calls, ["fake-restart"])
+        # final enabled set is exactly the larger plan: the step-2
+        # import re-enabled the tags step 1 disabled
+        self.assertEqual(gw.enabled_tag_paths(), self._planned_tag_paths(12))
+        cfg = gw.tag_config("Stress01", "Stress01_Coil_0004")
+        self.assertIsNotNone(cfg)
+        self.assertIsNot(cfg.get("enabled"), False)
+        # and across the whole run there was exactly ONE disable
+        # import (step 1's two tags) — step 2 disabled nothing new
+        disables = _import_bodies_with_disabled(gw)
+        self.assertEqual(len(disables), 1)
+        self.assertEqual(
+            disables[0][1], {"Stress01_Coil_0004", "Stress02_Coil_0004"}
+        )
+
+    def test_step_runs_with_root_shaped_export(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.export_shape = "root"  # root folder IS the payload
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]), mode="prune",
+            gateway_restart_cmd="fake-restart",
+            restart_runner=make_restart_runner(),
+        )
+        _report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(gw.enabled_tag_paths(), self._planned_tag_paths(6))
+        self.assertIs(gw.tag_config("Stress01", "Stale_A")["enabled"], False)
+
+    def test_missing_root_export_is_empty_tree(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()  # no tags stored: export answers 404
+        runner = make_runner(sim, gw, make_measure([(100, 4000)]),
+                             mode="prune")
+        _report, ok = runner.run([6])
+        self.assertTrue(ok)
+        exports = [c for c in gw.calls if c[1] == sweep._EXPORT_PATH]
+        # prune export + verify export, both treated as usable
+        self.assertGreaterEqual(len(exports), 2)
+        self.assertEqual(gw.enabled_tag_paths(), self._planned_tag_paths(6))
+
+    def test_empty_root_export_proceeds(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.tag_root = {"name": sweep._TAG_ROOT, "tagType": "Folder",
+                       "tags": []}
+        runner = make_runner(sim, gw, make_measure([(100, 4000)]),
+                             mode="prune")
+        _report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(gw.enabled_tag_paths(), self._planned_tag_paths(6))
+
+    def test_count_mismatch_fails_step_and_stops_sweep(self):
+        sim = FakeSim(stats_series=climbing_stats(2))
+        gw = self._gateway()
+        gw.lose_imported_tags_for = {"Stress02"}  # import "succeeds"
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(sim, gw, measure, mode="prune")
+        report, ok = runner.run([6, 12])
+        self.assertFalse(ok)
+        self.assertEqual(len(report["steps"]), 1)  # sweep stopped
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("tag count mismatch", row["failure_reason"])
+        self.assertIn("3 enabled tag(s)", row["failure_reason"])  # actual
+        self.assertIn("expected 6", row["failure_reason"])  # expected
+        self.assertEqual(measure.calls, [])
+
+    def test_settle_errors_fail_step_with_mismatch_reason(self):
+        sim = FakeSim(stats_series=[
+            {"requests": 100, "errors": 3},
+            {"requests": 200, "errors": 9},
+        ])
+        gw = self._gateway()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(sim, gw, measure, mode="prune")
+        report, ok = runner.run([6, 12])
+        self.assertFalse(ok)
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("tag/register mismatch suspected",
+                      row["failure_reason"])
+        self.assertIn("stale tags from a larger configuration",
+                      row["failure_reason"])
+        self.assertEqual(measure.calls, [])  # nothing was measured
+        # and the sim counters were reset before the settle samples,
+        # so the errors seen were this step's alone
+        sim_paths = [(c[0], c[1]) for c in sim.calls]
+        self.assertLess(sim_paths.index(("POST", "/api/stats/reset")),
+                        sim_paths.index(("GET", "/api/stats")))
+
+
+# ---------------------------------------------------------------------------
+# Prune mode: prune-triggered gateway restart (chunk K)
+# (imports update the config store but do NOT stop the gateway
+# polling already-running disabled tags — observed live on Ignition
+# 8.3.10; only a restart does)
+# ---------------------------------------------------------------------------
+
+
+class TestGatewayRestart(unittest.TestCase):
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def test_restart_once_after_prune_with_order_and_readiness(self):
+        timeline = []
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        sim.timeline = timeline
+        gw.timeline = timeline
+        gw.add_stale_tags("Stress01", ["Stale_A", "Stale_B"])
+        # readiness: connection refused, then not-yet-RUNNING, then up
+        gw.ping_script = ["error", "STARTING", "RUNNING"]
+        restart = make_restart_runner(timeline=timeline)
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, gw, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        _report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(restart.calls, ["fake-restart"])
+        self.assertEqual(len(measure.calls), 1)
+        # readiness really was polled through the rough patch
+        pings = [c for c in gw.calls if c[1] == sweep._PING_PATH]
+        self.assertEqual(len(pings), 3)
+
+        def idx(entry, occurrence=0):
+            hits = [i for i, e in enumerate(timeline) if e == entry]
+            return hits[occurrence]
+
+        disable_idx = next(
+            i for i, (m, p) in enumerate(timeline)
+            if (m, p) == ("POST", sweep._IMPORT_PATH)
+        )
+        restart_idx = idx(("RESTART", "fake-restart"))
+        # prune (disable import) BEFORE the sim reconfigure — the
+        # no-mismatch-window property
+        self.assertLess(disable_idx, idx(("PUT", "/api/config")))
+        # the restart lands after the verify export (the second
+        # export of the step) and before the stats reset, and the
+        # reset precedes the settle stats samples
+        self.assertLess(idx(("GET", sweep._EXPORT_PATH), 1), restart_idx)
+        self.assertLess(restart_idx, idx(("POST", "/api/stats/reset")))
+        self.assertLess(
+            idx(("POST", "/api/stats/reset")), idx(("GET", "/api/stats"))
+        )
+
+    def test_prune_without_restart_cmd_fails_loudly_no_measure(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A", "Stale_B", "Stale_C"])
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(sim, gw, measure, mode="prune",
+                             restart_runner=restart)
+        report, ok = runner.run([6, 12])
+        self.assertFalse(ok)
+        self.assertEqual(len(report["steps"]), 1)  # sweep stopped
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        reason = row["failure_reason"]
+        self.assertIn("disabled 3 stale tag(s)", reason)
+        self.assertIn("must be restarted", reason)
+        self.assertIn("GATEWAY_RESTART_CMD", reason)
+        # nothing was measured, the restart was never attempted,
+        # and the sim counters were never reset for a measurement
+        self.assertEqual(measure.calls, [])
+        self.assertEqual(restart.calls, [])
+        self.assertEqual(sim.calls_to("POST", "/api/stats/reset"), [])
+
+    def test_no_prune_no_restart_even_with_cmd(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()  # no stale tags anywhere
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, gw, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        _report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(restart.calls, [])
+        self.assertEqual(
+            [c for c in gw.calls if c[1] == sweep._PING_PATH], []
+        )
+        self.assertEqual(len(measure.calls), 1)
+
+    def test_restart_cmd_nonzero_exit_fails_step(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        restart = make_restart_runner(exit_code=3)
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, gw, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("restart command failed", row["failure_reason"])
+        self.assertIn("exit code 3", row["failure_reason"])
+        self.assertEqual(measure.calls, [])
+        # readiness was never polled after a failed restart command
+        self.assertEqual(
+            [c for c in gw.calls if c[1] == sweep._PING_PATH], []
+        )
+
+    def test_readiness_timeout_fails_step(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        gw.ping_default = "STARTING"  # never comes back
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, gw, measure, mode="prune",
+            gateway_restart_cmd="fake-restart",
+            restart_runner=make_restart_runner(),
+            restart_ready_timeout=0.6, restart_poll_interval=0.2,
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("did not become ready", row["failure_reason"])
+        self.assertIn("StatusPing", row["failure_reason"])
+        self.assertEqual(measure.calls, [])
+        pings = [c for c in gw.calls if c[1] == sweep._PING_PATH]
+        self.assertGreaterEqual(len(pings), 3)
+
+    def test_restart_cmd_defaults_from_env(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        restart = make_restart_runner()
+        env = dict(AUTH_ENV, GATEWAY_RESTART_CMD="env-restart")
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]), mode="prune",
+            env=env, restart_runner=restart,
+        )
+        _report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(restart.calls, ["env-restart"])
+
+
+# ---------------------------------------------------------------------------
+# Mode dispatch (chunk M): the mode selects the per-step sequence,
+# the granularity rule is gate-only, and the mode is recorded in
+# the profile, every step row, and both report files
+# ---------------------------------------------------------------------------
+
+
+class TestModeDispatch(unittest.TestCase):
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def test_validate_mode(self):
+        self.assertEqual(sweep.validate_mode("gate"), "gate")
+        self.assertEqual(sweep.validate_mode(" Prune "), "prune")
+        for bad in ("bogus", "", None, "gating"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                sweep.validate_mode(bad)
+
+    def test_runner_rejects_unknown_mode(self):
+        with self.assertRaises(ValueError):
+            make_runner(FakeSim(), FakeGateway(),
+                        make_measure([]), mode="bogus")
+
+    def test_gate_never_touches_prune_machinery(self):
+        # a disabled stale tag sits in the tree (gate's setup
+        # repair imports over it) and a restart command IS
+        # configured: gate mode must still never disable-import,
+        # ping StatusPing, or run a restart
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"], enabled=False)
+        restart = make_restart_runner()
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]),
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(restart.calls, [])
+        self.assertEqual(
+            [c for c in gw.calls if c[1] == sweep._PING_PATH], [])
+        self.assertEqual(_import_bodies_with_disabled(gw), [])
+        # the sim was configured exactly once — to the max
+        self.assertEqual(len(sim.calls_to("PUT", "/api/config")), 1)
+        self.assertEqual(report["profile"]["mode"], "gate")
+        self.assertEqual(report["steps"][0]["mode"], "gate")
+
+    def test_prune_reconfigures_sim_per_step(self):
+        sim = FakeSim(stats_series=climbing_stats(2))
+        gw = self._gateway()
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000), (100, 4000)]),
+            mode="prune",
+        )
+        report, ok = runner.run([6, 12])
+        self.assertTrue(ok)
+        puts = sim.calls_to("PUT", "/api/config")
+        self.assertEqual([c[2]["total_tags"] for c in puts], [6, 12])
+        self.assertEqual(report["profile"]["mode"], "prune")
+        self.assertIsNone(report["profile"]["per_device_tags"])
+        self.assertIs(
+            report["profile"]["gateway_restart_cmd_configured"], False)
+        self.assertEqual(
+            [r["mode"] for r in report["steps"]], ["prune", "prune"])
+        # rows carry the full device count (no gating subset)
+        self.assertEqual(
+            [r["device_count"] for r in report["steps"]], [2, 2])
+
+    def test_prune_ignores_gate_granularity(self):
+        # devices=2, max 250 -> gate granularity would be 125 and
+        # the 100-tag step is not a multiple; prune runs it fine
+        sim = FakeSim(stats_series=climbing_stats(2))
+        gw = self._gateway()
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000), (100, 4000)]),
+            mode="prune",
+        )
+        report, ok = runner.run([100, 250])
+        self.assertTrue(ok)
+        self.assertEqual(len(report["steps"]), 2)
+
+    def test_gate_rejects_the_ungateable_ladder(self):
+        sim = FakeSim()
+        gw = self._gateway()
+        runner = make_runner(sim, gw, make_measure([(100, 4000)]))
+        report, ok = runner.run([100, 250])
+        self.assertFalse(ok)
+        self.assertEqual(report["state"], "aborted")
+        self.assertEqual(sim.calls, [])
+        self.assertEqual(gw.calls, [])
+
+    def test_prune_mode_recorded_in_saved_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = FakeSim(stats_series=climbing_stats(1))
+            gw = FakeGateway()
+            gw.add_device("Stress01", 502)
+            runner = make_runner(
+                sim, gw, make_measure([(100, 4000)]), mode="prune")
+            report, ok = runner.run([6])
+            self.assertTrue(ok)
+            json_path, md_path = sweep.save_sweep(report, Path(tmp))
+            saved = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["profile"]["mode"], "prune")
+            self.assertEqual(saved["steps"][0]["mode"], "prune")
+            md = md_path.read_text(encoding="utf-8")
+            self.assertIn("**Mode: prune**", md)
+            self.assertIn("true N-tag gateway", md)
+            self.assertIn("| Mode | prune |", md)
+
+    def test_gate_mode_recorded_in_saved_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = FakeSim(stats_series=climbing_stats(1))
+            gw = FakeGateway()
+            gw.add_device("Stress01", 502)
+            runner = make_runner(sim, gw, make_measure([(100, 4000)]))
+            report, ok = runner.run([6])
+            self.assertTrue(ok)
+            json_path, md_path = sweep.save_sweep(report, Path(tmp))
+            saved = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["profile"]["mode"], "gate")
+            self.assertEqual(saved["steps"][0]["mode"], "gate")
+            md = md_path.read_text(encoding="utf-8")
+            self.assertIn("**Mode: gate**", md)
+            self.assertIn("full max tree resident", md)
+
+
+# ---------------------------------------------------------------------------
 # Report rescoping (chunk L): the sim reports against its MAX
 # configuration; the sweep rescopes the step's report to the
 # step's enabled subset
@@ -1414,6 +2031,316 @@ class TestHooks(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(report["state"], "completed")
         self.assertEqual(len(measure.calls), 1)
+
+
+class FlakyClient:
+    """Wraps a fake client; raises scripted exceptions for the
+    first calls matching (method, path), then delegates. Script:
+    ``{(method, path): [exception-or-None, ...]}`` — entries are
+    consumed one per matching call, None means "delegate this
+    one". Every raised exception is recorded in ``raised``."""
+
+    def __init__(self, inner, script):
+        self.inner = inner
+        self.script = {key: list(value) for key, value in script.items()}
+        self.raised = []
+
+    def request(self, method, path, body=None, params=None):
+        queue = self.script.get((method, path))
+        if queue:
+            exc = queue.pop(0)
+            if exc is not None:
+                self.raised.append(exc)
+                raise exc
+        return self.inner.request(method, path, body=body, params=params)
+
+    def get(self, path, params=None):
+        return self.request("GET", path, params=params)
+
+    def post(self, path, body=None, params=None):
+        return self.request("POST", path, body=body, params=params)
+
+    def put(self, path, body=None, params=None):
+        return self.request("PUT", path, body=body, params=params)
+
+
+# ---------------------------------------------------------------------------
+# Transport hardening (chunk N): a gateway mid-restart resets
+# connections as a matter of course, and the exception that
+# surfaces is often http.client.RemoteDisconnected — a
+# ConnectionResetError, NOT a URLError. The Dec 8 prune-mode
+# smoke run died with exactly that escaping every handler: the
+# sweep aborted with a bare "Connection reset by peer", state
+# "failed", and no step rows, after an otherwise perfect prune +
+# restart. These tests pin the hardened behaviour.
+# ---------------------------------------------------------------------------
+
+
+class TestTransportHardening(unittest.TestCase):
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def test_readiness_retries_remote_disconnected_then_running(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flaky = FlakyClient(gw, {
+            ("GET", sweep._PING_PATH): [
+                http.client.RemoteDisconnected(
+                    "Remote end closed connection without response"),
+                ConnectionResetError(54, "Connection reset by peer"),
+                None,  # delegate -> RUNNING
+            ],
+        })
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flaky, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(restart.calls, ["fake-restart"])
+        self.assertEqual(len(flaky.raised), 2)
+        self.assertEqual(len(measure.calls), 1)
+        self.assertEqual(report["steps"][0]["status"], "measured")
+
+    def test_readiness_only_resets_fails_step_with_transport_reason(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flaky = FlakyClient(gw, {
+            ("GET", sweep._PING_PATH): [
+                http.client.RemoteDisconnected("reset") for _ in range(20)
+            ],
+        })
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flaky, measure, mode="prune",
+            gateway_restart_cmd="fake-restart",
+            restart_runner=make_restart_runner(),
+            restart_ready_timeout=0.6, restart_poll_interval=0.2,
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        # a recorded failed step, NOT a bare fatal abort
+        self.assertIsNone(report["aborted"])
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("connection reset", row["failure_reason"])
+        self.assertIn("readiness wait", row["failure_reason"])
+        self.assertEqual(measure.calls, [])
+
+    def test_scan_trigger_reset_retried_then_step_proceeds(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()  # no stale tags -> no restart involved
+        flaky = FlakyClient(gw, {
+            ("POST", sweep._SCAN_PATH): [
+                ConnectionResetError(54, "Connection reset by peer"),
+            ],
+        })
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(sim, flaky, measure, mode="prune")
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(len(flaky.raised), 1)
+        self.assertEqual(len(measure.calls), 1)
+        self.assertEqual(report["steps"][0]["status"], "measured")
+
+    def test_scan_trigger_reset_beyond_budget_fails_step(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        flaky = FlakyClient(gw, {
+            ("POST", sweep._SCAN_PATH): [
+                ConnectionResetError(54, "Connection reset by peer")
+                for _ in range(10)
+            ],
+        })
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(sim, flaky, measure, mode="prune")
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        self.assertIsNone(report["aborted"])
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("connection reset", row["failure_reason"])
+        self.assertIn("scan trigger", row["failure_reason"])
+        # the bounded retry spent exactly its budget, no more
+        self.assertEqual(len(flaky.raised), sweep.TRANSPORT_RETRY_ATTEMPTS)
+        self.assertEqual(measure.calls, [])
+
+    def test_trial_guard_reset_is_a_failed_step_not_an_abort(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        flaky = FlakyClient(gw, {
+            ("GET", sweep._TRIAL_PATH): [
+                http.client.RemoteDisconnected("reset") for _ in range(10)
+            ],
+        })
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(sim, flaky, measure, mode="prune")
+        report, ok = runner.run([6, 12])
+        self.assertFalse(ok)
+        # the sweep-level error stays clean: a failed STEP row
+        # carries the outcome, not the bare "failed" abort
+        self.assertIsNone(report["aborted"])
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("connection reset", row["failure_reason"])
+        self.assertIn("trial guard", row["failure_reason"])
+        self.assertEqual(len(flaky.raised), sweep.TRANSPORT_RETRY_ATTEMPTS)
+        # the step failed before anything was changed on the sim
+        self.assertEqual(sim.calls_to("PUT", "/api/config"), [])
+        self.assertEqual(measure.calls, [])
+
+    def test_transport_error_mid_step_becomes_failed_row(self):
+        # The prune's export GET is not one of the bounded-retry
+        # calls: the step-level conversion must catch the raw
+        # transport error and record the step as failed.
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flaky = FlakyClient(gw, {
+            ("GET", sweep._EXPORT_PATH): [
+                ConnectionResetError(54, "Connection reset by peer"),
+            ],
+        })
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flaky, measure, mode="prune",
+            gateway_restart_cmd="fake-restart",
+            restart_runner=make_restart_runner(),
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        self.assertIsNone(report["aborted"])
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("connection reset", row["failure_reason"])
+        self.assertIn("step's execution", row["failure_reason"])
+        self.assertEqual(measure.calls, [])
+
+    def test_converted_transport_error_mid_step_becomes_failed_row(self):
+        # What the REAL HttpClient raises after conversion is a
+        # TransportError — a SweepError subclass. The conversion
+        # clause must win over the generic fatal-abort clause, or
+        # the live bug returns through the front door.
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        converted = sweep.TransportError(
+            "cannot reach http://gw:8088: ConnectionResetError: "
+            "[Errno 54] Connection reset by peer"
+        )
+        converted.__cause__ = ConnectionResetError(
+            54, "Connection reset by peer")
+        flaky = FlakyClient(gw, {
+            ("GET", sweep._EXPORT_PATH): [converted],
+        })
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flaky, measure, mode="prune",
+            gateway_restart_cmd="fake-restart",
+            restart_runner=make_restart_runner(),
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        self.assertIsNone(report["aborted"])
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("connection reset", row["failure_reason"])
+        self.assertEqual(measure.calls, [])
+
+
+class _ScriptedOpener:
+    """A urllib opener stand-in: open() raises the scripted
+    exception, or returns the scripted response object."""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    def open(self, req, timeout=None):
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+class _FakeHttpResponse:
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestHttpClientTransport(unittest.TestCase):
+    def test_remote_disconnected_becomes_transport_error(self):
+        client = sweep.HttpClient(
+            "http://gw:8088",
+            opener=_ScriptedOpener(
+                http.client.RemoteDisconnected("closed")),
+        )
+        with self.assertRaises(sweep.TransportError) as ctx:
+            client.get("/StatusPing")
+        # still a SweepError for existing handlers, with the raw
+        # exception chained for the label/diagnostics
+        self.assertIsInstance(ctx.exception, sweep.SweepError)
+        self.assertIsInstance(ctx.exception.__cause__,
+                              http.client.RemoteDisconnected)
+
+    def test_url_error_becomes_transport_error(self):
+        client = sweep.HttpClient(
+            "http://gw:8088",
+            opener=_ScriptedOpener(
+                urllib.error.URLError("connection refused")),
+        )
+        with self.assertRaises(sweep.TransportError) as ctx:
+            client.get("/StatusPing")
+        self.assertIsInstance(ctx.exception.__cause__,
+                              urllib.error.URLError)
+
+    def test_timeout_becomes_transport_error(self):
+        client = sweep.HttpClient(
+            "http://gw:8088",
+            opener=_ScriptedOpener(TimeoutError("timed out")),
+        )
+        with self.assertRaises(sweep.TransportError):
+            client.get("/StatusPing")
+
+    def test_http_error_status_still_returned_not_raised(self):
+        err = urllib.error.HTTPError(
+            "http://gw:8088/x", 503, "unavailable", {},
+            io.BytesIO(b'{"state": "STARTING"}'),
+        )
+        client = sweep.HttpClient(
+            "http://gw:8088", opener=_ScriptedOpener(err))
+        status, data = client.get("/x")
+        self.assertEqual(status, 503)
+        self.assertEqual(data, {"state": "STARTING"})
+
+    def test_successful_response_unchanged(self):
+        client = sweep.HttpClient(
+            "http://gw:8088",
+            opener=_ScriptedOpener(
+                _FakeHttpResponse(200, b'{"state": "RUNNING"}')),
+        )
+        status, data = client.get("/StatusPing")
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"state": "RUNNING"})
 
 
 if __name__ == "__main__":

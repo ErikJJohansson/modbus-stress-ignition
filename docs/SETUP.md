@@ -315,137 +315,242 @@ at a fixed tag-group rate, measures with the same benchmark path as
 throughput among steps that held at/above the efficiency threshold
 (default 95%).
 
+The sweep has **two modes** (Erik's call, 2026-12-08 — keep both):
+
+- **`gate` (default) — quick checks.** The max tag tree is imported
+  once and the simulator runs the max configuration for the whole
+  sweep; each step just enables the devices it needs and disables
+  the rest. Fast (minutes, no restarts), but low-step numbers read
+  pessimistically — the gateway still books every idle tag config
+  (measured 2026-12-08: ~20 efficiency points low at the small
+  steps; the distortion shrinks as steps climb and is zero at the
+  max step). The size of the distortion depends on the gateway's
+  *engine* history, not just its config: tag imports do not change
+  what a running gateway executes until it restarts (see prune
+  below), so if the resident tree was never live in the engine —
+  e.g. gate runs right after a prune left the extra tags disabled
+  and a repair import re-enabled them on paper only — the idle
+  load is absent and gate numbers can match prune numbers. Treat
+  gate readings as engine-state-dependent: fine for a quick check,
+  not a citable capacity figure.
+- **`prune` — official numbers.** Each step prunes the gateway's
+  tag tree to exactly that step's tags, so the gateway under test
+  is a true N-tag gateway. This is the mode for cross-PC
+  comparisons — it produced the reference headline (266,345
+  values/s at 50,000 tags on the Mini gateway). It is slower:
+  per-step exports/imports, and a gateway restart whenever a prune
+  disabled tags (see below).
+
+> **Reports from different modes are not directly comparable.**
+> A gate-mode step and a prune-mode step at the same tag total
+> measure different gateway states (full tree resident vs pruned
+> tree). Every sweep report records its mode in the profile, in
+> every step row, and at the top of the Markdown — compare like
+> with like.
+
 ```bash
 export GATEWAY_COOKIE='…'        # session cookie from the §0.3 login
-export GATEWAY_CSRF_TOKEN='…'    # csrfToken from GET /data/app/session
+export GATEWAY_CSRF_TOKEN='…'
 
+# gate mode (default)
 python3 -m modbus_stress.sweep --sim http://127.0.0.1:18080 \
   --gateway-url http://127.0.0.1:8088 \
   --steps 10000,25000,50000,100000,250000 --devices 50 \
   --tag-group Stress_250ms --label "mini-gateway" --out reports/
+
+# prune mode (needs the gateway restart command — see below)
+python3 -m modbus_stress.sweep --sim http://127.0.0.1:18080 \
+  --gateway-url http://127.0.0.1:8088 --mode prune \
+  --steps 10000,25000,50000,100000,250000 --devices 50 \
+  --tag-group Stress_250ms --label "mini-gateway" --out reports/ \
+  --gateway-restart-cmd "docker restart ignition-gateway"
 ```
 
-Run `--dry-plan` first: it prints the steps with their per-step
-device counts, the one-time setup, the per-step actions and the
-stop rule, and touches nothing.
+Run `--dry-plan` first: it prints the mode, the steps, the setup
+and per-step actions and the stop rule, and touches nothing. For
+prune it also says whether a restart command is configured (never
+the command itself).
 
-**The model — device gating.** The sweep is defined by a *maximum
-configuration*: the largest step's tag total spread evenly across
-the device count (250,000 tags over 50 devices = 5,000 tags per
-device). The gateway's tag tree is built **once**, at that max
-plan, and the simulator runs the max configuration for the whole
-sweep. Each step then simply enables the devices it needs and
-disables the rest — a 10,000-tag step enables the first 2 devices,
-25,000 enables 5, and so on. Steps are therefore **whole devices**:
-the largest step must divide evenly across the device count, and
-every step must be a multiple of the per-device tag count. An
-un-gateable ladder fails at plan time (CLI, `--dry-plan` and
-dashboard alike) naming the offending step and the granularity.
+Shared by both modes:
 
-Why gating instead of editing tags per step: device enable/disable
-through the resources API takes effect **live** — verified
-2026-12-08, when the seven bench devices were disabled and their
-reconnect storms stopped immediately, no restart. Tag-level
-disabling by import does not: it updates the config store, but the
-running gateway keeps polling already-running disabled tags until
-it restarts (also verified live, the hard way). The earlier sweep
-design pruned tags per step and restarted the gateway whenever a
-prune had disabled anything; gating removes both the per-step
-80 MB exports/imports and the restart.
+- **Auth check + trial guard** — both env vars must be present,
+  and the anonymous trial read must show at least settle +
+  measure + 120 s left. Both run *before* anything is changed,
+  and the trial guard re-runs before every step. Credentials come
+  from the environment only, never the command line.
+- **Devices** — each needed Stress device is fetched via the
+  resources find route. Missing ones are created by **cloning an
+  existing Stress device's complete settings tree** (§3's warning
+  applies: partial trees are rejected) with only the port adapted.
+  If no Stress device exists to clone, the sweep aborts with that
+  message — create one device by hand first. Devices beyond the
+  count are **disabled, not deleted**; devices within count are
+  enabled.
+- **Stats reset, scan + settle + measure** — the sim's counters
+  are reset (`POST /api/stats/reset`) only once the step's gateway
+  state is final, so the settle checks see only clean
+  steady-state traffic. Then config scan, the settle wait, a
+  check that the sim actually sees requests climbing (zero
+  traffic fails the step), and a normal benchmark measurement.
+  The settle check also **gates on errors**: any Modbus exception
+  responses during settle fail the step with a "tag/register
+  mismatch suspected" reason — a clean step has zero.
+- **Stop rule:** steps run while efficiency ≥ threshold. After
+  the first step below it, exactly one more step runs to confirm
+  the knee, then the sweep stops. If the first step is already
+  below, the second still runs, and the headline reports that the
+  knee is below the smallest step. If every step passes, the
+  headline says the knee was not reached — add bigger steps.
+- **Output:** `sweep-<timestamp>-<label>.json` + `.md` in `--out`
+  (the Markdown leads with the headline, the mode line and the
+  step table). Sweep files are a different shape from benchmark
+  reports and are **not** uploaded to the dashboard's report
+  store — but leaving them in `reports/` is safe: the reports
+  listing shows them with empty metrics instead of erroring.
 
-How it works:
+### 7.1 Gate mode — device gating
 
-1. **Auth check + trial guard** — both env vars must be present,
-   and the anonymous trial read must show at least settle +
-   measure + 120 s left. Both run *before* the one-time setup, so
-   a sweep that can't proceed changes nothing at all; the trial
-   guard then re-runs before every step. Credentials come from
-   the environment only, never the command line.
-2. **One-time setup** (before step 1, and only when needed):
-   - **Devices** — each needed Stress device is fetched via the
-     resources find route. Missing ones are created by **cloning
-     an existing Stress device's complete settings tree** (§3's
-     warning applies: partial trees are rejected) with only the
-     port adapted. If no Stress device exists to clone, the sweep
-     aborts with that message — create one device by hand first.
-     Devices beyond the count (left over from a larger
-     configuration) are **disabled, not deleted**; devices within
-     count are enabled.
-   - **Simulator** — `PUT /api/config` with the **max** tag total,
-     once; the sweep waits for the max plan to be running. The
-     sim does not change per step afterwards.
-   - **Tag tree check + repair** — the tree under `StressSim` is
-     read via `GET /data/api/v1/tags/export` (recursive). If the
-     total and enabled counts are both exactly the max total, the
-     tree already matches and nothing is imported. Otherwise the
-     full max plan is imported in per-device chunks (an `Overwrite`
-     import re-enables tags a previous configuration disabled —
-     after the old prune design this repair path is the *normal*
-     case, e.g. a 250k tree with 240k tags disabled) and the tree
-     is exported again: the enabled count must now equal the max
-     total, or the sweep aborts loudly with both counts. (The 8.3
-     tags API surface is **export/import only** — exactly two
-     routes — verified against the gateway's authenticated
-     OpenAPI spec on 2026-12-08. There is no tag delete route and
-     no tag browse route on 8.3.10.)
-3. **Per step — device gating.** For each Stress device, the
-   sweep GETs its current resource and, when `enabled` differs
-   from the step's need, PUTs the **full resource back with only
-   `enabled` flipped** — complete settings tree, current
-   signature and every other field preserved. It then re-reads
-   every device and verifies the enabled set is exactly the
-   step's first-K devices; a mismatch fails the step before
-   anything is measured.
-4. **Stats reset, scan + settle + measure** — the sim's counters
-   are reset (`POST /api/stats/reset`) *after* the gating is
-   verified, so the settle checks see only clean steady-state
-   traffic. Then config scan, the settle wait, a check that the
-   sim actually sees requests climbing (zero traffic fails the
-   step), and a normal benchmark measurement. The settle check
-   also **gates on errors**: any Modbus exception responses
-   during settle fail the step with a "tag/register mismatch
-   suspected" reason — a clean step has zero. The benchmark
-   report the sim builds describes its (max) configuration, so
-   the sweep **rescopes it to the step's enabled subset** before
-   recording it: demand, efficiency, effective interval and tag
-   coverage are all computed against the step's tag total, not
-   the max. (The traffic figures themselves need no adjustment —
-   disabled devices receive no connections, so only the enabled
-   subset generated them.)
+The sweep is defined by a *maximum configuration*: the largest
+step's tag total spread evenly across the device count (250,000
+tags over 50 devices = 5,000 tags per device). The gateway's tag
+tree is built **once**, at that max plan, and the simulator runs
+the max configuration for the whole sweep. Each step then simply
+enables the devices it needs and disables the rest — a 10,000-tag
+step enables the first 2 devices, 25,000 enables 5, and so on.
+Steps are therefore **whole devices**: the largest step must
+divide evenly across the device count, and every step must be a
+multiple of the per-device tag count. An un-gateable ladder fails
+at plan time (CLI, `--dry-plan` and dashboard alike) naming the
+offending step and the granularity.
 
-**Accepted trade-off** (Erik's call, 2026-12-08): at low steps the
-gateway still carries all max-tree tag configs in its execution
-engine. Tags on disabled devices evaluate cheaply — bad quality,
-no network traffic — but not for free, so low-step numbers are
-slightly pessimistic versus a gateway whose tree truly held only
-that step's tags. The distortion shrinks as the steps climb and
-is **zero at the max step**, where the whole tree is live anyway —
-and the knee and the headline live at the top of the ladder.
+Why gating works at all: device enable/disable through the
+resources API takes effect **live** — verified 2026-12-08, when
+the seven bench devices were disabled and their reconnect storms
+stopped immediately, no restart. Tag-level disabling by import
+does not (that's prune mode's restart problem, §7.2).
 
-**Stop rule:** steps run while efficiency ≥ threshold. After the
-first step below it, exactly one more step runs to confirm the knee,
-then the sweep stops. If the first step is already below, the second
-still runs, and the headline reports that the knee is below the
-smallest step. If every step passes, the headline says the knee was
-not reached — add bigger steps.
+One-time setup (before step 1, and only when needed):
 
-**Output:** `sweep-<timestamp>-<label>.json` + `.md` in `--out`
-(the Markdown leads with the headline and the step table). Sweep
-files are a different shape from benchmark reports and are **not**
-uploaded to the dashboard's report store — but leaving them in
-`reports/` is safe: the reports listing shows them with empty
-metrics instead of erroring.
+- **Simulator** — `PUT /api/config` with the **max** tag total,
+  once; the sweep waits for the max plan to be running. The sim
+  does not change per step afterwards.
+- **Tag tree check + repair** — the tree under `StressSim` is
+  read via `GET /data/api/v1/tags/export` (recursive). If the
+  total and enabled counts are both exactly the max total, the
+  tree already matches and nothing is imported. Otherwise the
+  full max plan is imported in per-device chunks (an `Overwrite`
+  import re-enables tags a previous configuration disabled) and
+  the tree is exported again: the enabled count must now equal
+  the max total, or the sweep aborts loudly with both counts.
+  (The 8.3 tags API surface is **export/import only** — exactly
+  two routes — verified against the gateway's authenticated
+  OpenAPI spec on 2026-12-08. There is no tag delete route and
+  no tag browse route on 8.3.10.)
 
-**Leave-state:** the simulator stays at the max configuration and
-the gateway stays gated at the last executed step, still polling.
-To go back to a small profile, re-run §1–§4 by hand or start a
-one-step sweep.
+Per step, the sweep GETs each Stress device's current resource
+and, when `enabled` differs from the step's need, PUTs the **full
+resource back with only `enabled` flipped** — complete settings
+tree, current signature and every other field preserved. It then
+re-reads every device and verifies the enabled set is exactly the
+step's first-K devices; a mismatch fails the step before anything
+is measured. The benchmark report the sim builds describes its
+(max) configuration, so the sweep **rescopes it to the step's
+enabled subset** before recording it: demand, efficiency,
+effective interval and tag coverage are all computed against the
+step's tag total, not the max. (The traffic figures themselves
+need no adjustment — disabled devices receive no connections, so
+only the enabled subset generated them.)
 
-**From the dashboard instead:** the simulator's web UI has a
-**Capacity sweep** card with the same fields (steps, devices, tag
-group, threshold, step duration, settle, label, gateway URL),
-Start/Stop buttons, and a live step table that fills in as steps
-complete. Three things to know:
+**Leave-state (gate):** the simulator stays at the max
+configuration and the gateway stays gated at the last executed
+step, still polling. To go back to a small profile, re-run §1–§4
+by hand or start a one-step sweep.
+
+### 7.2 Prune mode — true N-tag gateway
+
+Each step fully re-does the §1–§5 setup at that step's tag total,
+in an order chosen so the gateway never polls a tag set the sim
+isn't serving:
+
+1. **Prune FIRST — "export, diff, disable".** The step's plan is
+   built locally (only the sim's reported settings are read; the
+   sim keeps running its previous configuration, so there is
+   never a window where the gateway polls the old tag set against
+   a smaller sim). The gateway's current tree is read via
+   `GET /data/api/v1/tags/export` (recursive), every *enabled*
+   tag that isn't in the step's plan is diffed out, and those
+   tags are re-imported with their exported configs plus
+   `enabled=false`. This matters: `Overwrite` imports never
+   remove tags, so stepping down from a larger configuration
+   otherwise leaves stale tags polling registers the sim no
+   longer has — the first live sweep run hit exactly this
+   (~240k stale tags, ~5,000 exception responses/sec, garbage
+   measurements). Tags already disabled are left alone; a later
+   step whose plan includes them re-enables them via its normal
+   import. Why disable instead of delete: the export/import-only
+   API surface (§7.1). Each export of a huge tree is a large
+   payload; at a handful of exports per step that's acceptable.
+2. **Devices** — as in the shared list above, sized to the step.
+3. **Sim reconfigure + tag import + verify.** `PUT /api/config`
+   with the step's tag total; the sweep waits for the new plan to
+   be running. Then the per-device tag import exactly as in §4,
+   with success/failure counts verified per chunk. Finally the
+   tree is exported again and the **enabled** tag count under
+   `StressSim` must equal the step's tag total, or the step fails
+   with both counts.
+4. **Gateway restart — only when the prune disabled tags.**
+   Disabling by import updates the gateway's config store (the
+   verify export in step 3 proves it: exactly the step's tags
+   enabled), but it does **not** stop the running gateway from
+   polling tags that were already executing. Observed live on
+   Ignition 8.3.10 (2026-12-08): after a config-perfect prune
+   (10,000 enabled / 240,000 disabled), the gateway kept polling
+   the disabled tags at ~600 error req/s (a 75–95% error rate)
+   indefinitely — until the gateway was restarted, after which
+   the identical config polled with **zero** errors. So when the
+   prune disabled >0 tags, the sweep runs the restart command
+   (`--gateway-restart-cmd`, the `GATEWAY_RESTART_CMD` env var,
+   or the dashboard field — the shell command that restarts the
+   gateway on the host running the sweep; the example above is
+   the Mini's Docker gateway, on bare metal use the service
+   command, e.g. `systemctl restart ignition`) and polls
+   `GET /StatusPing` until it reports `RUNNING` (240 s timeout;
+   a failed command or a gateway that never comes back fails the
+   step). If no restart command is configured, the step fails
+   loudly at this point rather than measuring a contaminated tag
+   set. When the prune disabled nothing there is nothing stale
+   executing and no restart happens — so an ascending ladder
+   restarts **at most once**, at its first step, and only when
+   starting from a larger standing configuration.
+5. **Stats reset, scan + settle + measure** — as in the shared
+   list above; the reset happens *after* any restart.
+
+**Post-restart connection resets are expected — and retried.**
+A gateway coming back from the restart resets connections while
+it boots, and the error that surfaces is usually
+`RemoteDisconnected` / `ConnectionResetError` (not a URLError).
+The readiness poll retries those inside its 240 s window, the
+trial-guard check and the scan trigger get a short bounded
+retry, and any transport failure that still escapes a step is
+recorded as that step's failure with the transport problem
+named — a sweep never dies with a bare "Connection reset by
+peer" and no step rows. (The first prune smoke run did exactly
+that, after an otherwise perfect prune + restart; chunk N fixed
+it.)
+
+Prune steps have **no granularity restriction**: any step totals
+work, gateable or not.
+
+**Leave-state (prune):** the gateway is left at the last executed
+step's configuration, still polling.
+
+### 7.3 From the dashboard instead
+
+The simulator's web UI has a **Capacity sweep** card with the
+same fields (steps, devices, tag group, threshold, step duration,
+settle, label, gateway URL), a **Mode** select — *Gate — quick
+check* / *Prune — official numbers* — Start/Stop buttons, and a
+live step table that fills in as steps complete. Things to know:
 
 - The credentials rule is identical, but the environment that
   matters is the **simulator server process's**: launch the
@@ -458,11 +563,21 @@ complete. Three things to know:
   finished sweep's report files land in the server's reports
   directory and show up in the dashboard's Reports list, exactly
   like CLI sweep files.
-- The status snapshot's config records the gating model next to
-  the run's own fields: `max_total` (the largest step) and
-  `per_device_tags` (the whole-device granularity every step
-  must be a multiple of). An un-gateable ladder is rejected with
-  a 400 before anything starts.
+- The **Gateway restart command** field appears only when the
+  mode is Prune. Following the same never-echo rule as the
+  credentials, a configured value (from the field, the server's
+  `GATEWAY_RESTART_CMD`, or a previous run) is never written back
+  into the page — the field only shows a "configured — leave
+  blank to keep it" placeholder. The status snapshot reports
+  `gateway_restart_cmd_configured` (true/false), never the
+  command.
+- The status snapshot's config records the mode plus the mode's
+  own fields: gate runs record `max_total` (the largest step)
+  and `per_device_tags` (the whole-device granularity every step
+  must be a multiple of — an un-gateable ladder is rejected with
+  a 400 before anything starts); prune runs record `max_total`
+  with `per_device_tags: null`, and any step totals are accepted.
+
 
 ## Cleanup
 

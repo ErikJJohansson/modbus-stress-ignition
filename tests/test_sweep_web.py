@@ -3,7 +3,11 @@
 Covers GET /api/sweep (status snapshot), POST /api/sweep/start
 (validation, gateway-auth gate, 202/409 semantics), POST
 /api/sweep/stop, the dashboard Sweep card, and the report files a
-finished web sweep saves. The runner is injected through
+finished web sweep saves. Chunk M adds the mode surface: the
+body's `mode` field (gate default / prune), mode-scoped ladder
+validation, and the restored chunk K gateway-restart-command
+plumbing for prune mode (TestSweepRestartCmd). The runner is
+injected through
 make_server's sweep_runner_factory, so no real sweep runs: the
 fake runner honours the real runner's progress/stop_event contract
 and — to prove the background thread can call back into this same
@@ -67,6 +71,24 @@ def gateway_env(present=True):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@contextlib.contextmanager
+def restart_cmd_env(value=None):
+    """Set (or clear) GATEWAY_RESTART_CMD in the server env,
+    restoring the previous value afterwards."""
+    saved = os.environ.get("GATEWAY_RESTART_CMD")
+    if value is None:
+        os.environ.pop("GATEWAY_RESTART_CMD", None)
+    else:
+        os.environ["GATEWAY_RESTART_CMD"] = value
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("GATEWAY_RESTART_CMD", None)
+        else:
+            os.environ["GATEWAY_RESTART_CMD"] = saved
 
 
 # ---------------------------------------------------------------------------
@@ -303,10 +325,14 @@ class TestSweepStatus(SweepWebBase):
         self.assertIn(b"sweep_steps", body)
         self.assertIn(b"btn-sweep-start", body)
         self.assertIn(b"btn-sweep-stop", body)
-        # chunk L: device gating replaced the chunk K gateway
-        # restart plumbing — the card has no restart field anymore
-        self.assertNotIn(b"sweep_gateway_restart_cmd", body)
-        self.assertNotIn(b"gateway_restart_cmd", body)
+        # chunk M: the card has a mode select (Gate — quick check /
+        # Prune — official numbers) and the gateway restart command
+        # field, restored for prune mode (shown only then)
+        self.assertIn(b"sweep_mode", body)
+        self.assertIn(b"Gate", body)
+        self.assertIn(b"Prune", body)
+        self.assertIn(b"sweep_restart_row", body)
+        self.assertIn(b"sweep_gateway_restart_cmd", body)
         # the auth-not-configured notice the card toggles (its text
         # wraps across lines in the page source)
         self.assertIn(b"sweepauth", body)
@@ -384,6 +410,34 @@ class TestSweepStartValidation(SweepWebBase):
             self.assertIn("per-device", json.loads(resp)["error"])
         self.assertEqual(FakeRunner.instances, [])
 
+    def test_unknown_mode_is_400(self):
+        with gateway_env(True):
+            for bad in ("bogus", 42, None):
+                body = dict(VALID_BODY, mode=bad)
+                status, _, resp = _request(
+                    self.base, "POST", "/api/sweep/start", body
+                )
+                self.assertEqual(status, 400, f"mode={bad!r}")
+                self.assertIn("mode", json.loads(resp)["error"])
+        self.assertEqual(FakeRunner.instances, [])
+
+    def test_prune_mode_skips_gate_granularity(self):
+        # the same ladder test_ungateable_steps_is_400 rejects in
+        # gate mode is valid for prune: no whole-device restriction
+        with gateway_env(True):
+            body = dict(VALID_BODY, steps=[6, 18], devices=2,
+                        mode="prune")
+            status, _, _ = _request(
+                self.base, "POST", "/api/sweep/start", body
+            )
+            self.assertEqual(status, 202)
+            final = self.wait_for_state("completed")
+            self.assertEqual(final["config"]["mode"], "prune")
+            self.assertEqual(final["config"]["max_total"], 18)
+            self.assertIsNone(final["config"]["per_device_tags"])
+            runner = FakeRunner.instances[-1]
+            self.assertEqual(runner.kwargs["mode"], "prune")
+
     def test_non_object_body_is_400(self):
         with gateway_env(True):
             status, _, _ = _request(
@@ -421,6 +475,11 @@ class TestSweepRun(SweepWebBase):
             self.assertEqual(final["config"]["max_total"], 12)
             self.assertEqual(final["config"]["per_device_tags"], 6)
             self.assertNotIn("gateway_restart_cmd", final["config"])
+            # chunk M: the mode is in the config snapshot and the
+            # runner call; the default is gate
+            self.assertEqual(final["config"]["mode"], "gate")
+            runner0 = FakeRunner.instances[-1]
+            self.assertEqual(runner0.kwargs["mode"], "gate")
             self.assertIsNone(final["current_step"])
             self.assertIsNone(final["error"])
             self.assertIsNotNone(final["started_at"])
@@ -488,6 +547,82 @@ class TestSweepStopFlow(SweepWebBase):
             # and stopping again is a 409 — nothing is running anymore
             status, _, _ = _request(self.base, "POST", "/api/sweep/stop")
             self.assertEqual(status, 409)
+
+
+# ---------------------------------------------------------------------------
+# Prune mode: the gateway restart command plumbing (chunk K,
+# restored by chunk M — prune mode only)
+# ---------------------------------------------------------------------------
+
+
+class TestSweepRestartCmd(SweepWebBase):
+    def setUp(self):
+        super().setUp()
+        self._env = restart_cmd_env(None)
+        self._env.__enter__()
+        self.addCleanup(self._env.__exit__, None, None, None)
+
+    def _start(self, body):
+        with gateway_env(True):
+            status, _, _ = _request(
+                self.base, "POST", "/api/sweep/start", body
+            )
+            self.assertEqual(status, 202)
+            return self.wait_for_state("completed")
+
+    def test_body_restart_cmd_reaches_runner_but_not_snapshot(self):
+        final = self._start(dict(
+            VALID_BODY, mode="prune",
+            gateway_restart_cmd="docker restart gw"))
+        runner = FakeRunner.instances[-1]
+        self.assertEqual(
+            runner.kwargs["gateway_restart_cmd"], "docker restart gw")
+        # the snapshot reports THAT one is configured, never the
+        # command itself
+        self.assertNotIn("gateway_restart_cmd", final["config"])
+        self.assertTrue(final["gateway_restart_cmd_configured"])
+
+    def test_env_restart_cmd_used_when_body_omits_it(self):
+        with restart_cmd_env("docker restart env-gw"):
+            final = self._start(dict(VALID_BODY, mode="prune"))
+        runner = FakeRunner.instances[-1]
+        self.assertEqual(
+            runner.kwargs["gateway_restart_cmd"], "docker restart env-gw")
+        self.assertTrue(final["gateway_restart_cmd_configured"])
+
+    def test_restart_cmd_not_configured_anywhere(self):
+        final = self._start(dict(VALID_BODY, mode="prune"))
+        runner = FakeRunner.instances[-1]
+        self.assertIsNone(runner.kwargs["gateway_restart_cmd"])
+        self.assertFalse(final["gateway_restart_cmd_configured"])
+
+    def test_blank_restart_cmd_is_none(self):
+        final = self._start(dict(
+            VALID_BODY, mode="prune", gateway_restart_cmd="  "))
+        runner = FakeRunner.instances[-1]
+        self.assertIsNone(runner.kwargs["gateway_restart_cmd"])
+        self.assertFalse(final["gateway_restart_cmd_configured"])
+
+    def test_non_string_restart_cmd_is_400(self):
+        with gateway_env(True):
+            body = dict(VALID_BODY, mode="prune", gateway_restart_cmd=42)
+            status, _, resp = _request(
+                self.base, "POST", "/api/sweep/start", body
+            )
+            self.assertEqual(status, 400)
+            self.assertIn(
+                "gateway_restart_cmd", json.loads(resp)["error"])
+        self.assertEqual(FakeRunner.instances, [])
+
+    def test_gate_mode_ignores_the_restart_cmd_field(self):
+        # the field is prune-scoped: in gate mode it is not parsed,
+        # not stored, and never reaches the runner
+        final = self._start(dict(
+            VALID_BODY, gateway_restart_cmd="docker restart gw"))
+        runner = FakeRunner.instances[-1]
+        self.assertIsNone(runner.kwargs["gateway_restart_cmd"])
+        self.assertEqual(final["config"]["mode"], "gate")
+        self.assertNotIn("gateway_restart_cmd", final["config"])
 
 
 if __name__ == "__main__":
