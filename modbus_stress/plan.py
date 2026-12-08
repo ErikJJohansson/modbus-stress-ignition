@@ -11,6 +11,17 @@ from dataclasses import dataclass
 
 from .config import Config
 
+# Fast polling tag groups generated for the gateway (name, rate in ms).
+# Ignition tags reference one of these via their "tagGroup" property;
+# the groups themselves are installed as filesystem resources (see
+# export.tag_groups_zip) because neither the 8.3 REST API nor scripting
+# can create tag groups.
+TAG_GROUPS = (
+    ("Stress_100ms", 100),
+    ("Stress_250ms", 250),
+    ("Stress_500ms", 500),
+)
+
 # kind, area, Ignition address prefix, Ignition dataType, registers, read_only, name label
 _CYCLE = (
     ("int16", "holding", "HR", "Int2", 1, False, "Int16"),
@@ -36,6 +47,7 @@ class TagDef:
     data_type: str
     read_only: bool
     opc_item_path: str
+    tag_group: str = "Stress_250ms"
 
 
 @dataclass(frozen=True)
@@ -84,6 +96,7 @@ def build_plan(cfg: Config) -> list[DevicePlan]:
                     data_type=data_type,
                     read_only=read_only,
                     opc_item_path=f"[{name}]{ignition_address}",
+                    tag_group=cfg.tag_group,
                 )
             )
 

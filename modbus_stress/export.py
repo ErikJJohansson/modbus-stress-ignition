@@ -13,13 +13,14 @@ import pprint
 import zipfile
 
 from .config import Config
-from .plan import build_plan
+from .plan import TAG_GROUPS, build_plan
 
 __all__ = [
     "tags_json",
     "tags_csv",
     "devices_json",
     "ignition_setup_py",
+    "tag_groups_zip",
     "bundle_zip",
 ]
 
@@ -33,6 +34,7 @@ def _tag_dict(cfg, tag):
         "dataType": tag.data_type,
         "opcServer": cfg.opc_server,
         "opcItemPath": tag.opc_item_path,
+        "tagGroup": tag.tag_group,
     }
     if tag.read_only:
         d["readOnly"] = True
@@ -137,6 +139,17 @@ def ignition_setup_py(cfg: Config, sim_host: str) -> str:
     lines.append("# Devices that already exist are skipped (not fatal). Tags are")
     lines.append("# written under %s with collision policy 'o' (overwrite)," % base_path)
     lines.append("# so re-running is safe.")
+    lines.append("#")
+    lines.append("# IMPORTANT -- tag groups first: the tags below reference the")
+    lines.append("# fast polling tag groups Stress_100ms / Stress_250ms /")
+    lines.append("# Stress_500ms via their tagGroup property, and those groups")
+    lines.append("# must already exist on the gateway. Neither scripting nor")
+    lines.append("# the 8.3 REST API can create tag groups, so install them")
+    lines.append("# first from the tag-groups resource files in the download")
+    lines.append("# bundle (see docs/SETUP.md): unzip, copy the external/ tree")
+    lines.append("# into <gateway>/data/config/resources/, restart the gateway")
+    lines.append("# or scan its config, and confirm the groups show up under")
+    lines.append("# the %s provider before running this script." % cfg.tag_provider)
     lines.append("")
     lines.append("import system")
     lines.append("")
@@ -183,7 +196,19 @@ def _readme_txt(cfg: Config, sim_host: str, plans) -> str:
     lines.append("tags.json          Tag import for the Designer Tag Browser.")
     lines.append("tags.csv           Flat tag manifest (spreadsheet-friendly).")
     lines.append("devices.json       Device list for this configuration.")
+    lines.append("tag-groups/        Fast polling tag group resources + README")
+    lines.append("                   (install these on the gateway FIRST).")
     lines.append("README.txt         This file.")
+    lines.append("")
+    lines.append("First: install the tag groups")
+    lines.append("------------------------------")
+    lines.append("Every tag in this bundle polls through a fast tag group")
+    lines.append("(Stress_100ms / Stress_250ms / Stress_500ms, chosen by the")
+    lines.append("simulator's tag_group setting) via its tagGroup property.")
+    lines.append("Tag groups can't be created via the REST API or scripting,")
+    lines.append("so follow tag-groups/README.txt: copy the tag-groups/")
+    lines.append("external/ tree into <gateway>/data/config/resources/,")
+    lines.append("restart or scan the gateway config, then import the tags.")
     lines.append("")
     lines.append("Recommended: run ignition_setup.py")
     lines.append("----------------------------------")
@@ -217,6 +242,104 @@ def _readme_txt(cfg: Config, sim_host: str, plans) -> str:
     return "\n".join(lines)
 
 
+def _tag_groups_readme(cfg: Config) -> str:
+    lines = []
+    lines.append("modbus-stress-ignition -- fast polling tag groups")
+    lines.append("=" * 48)
+    lines.append("")
+    lines.append("This tree contains Ignition 8.3 tag-group resources for the")
+    lines.append("provider %r:" % cfg.tag_provider)
+    for name, rate in TAG_GROUPS:
+        lines.append("  - %s  (%d ms polling)" % (name, rate))
+    lines.append("")
+    lines.append("Tag groups cannot be created through the Ignition 8.3 REST")
+    lines.append("API or through scripting, so they are installed as gateway")
+    lines.append("filesystem resources instead.")
+    lines.append("")
+    lines.append("Install")
+    lines.append("-------")
+    lines.append("1. Unzip this download.")
+    lines.append("2. Copy the external/ tree into the gateway's config resources")
+    lines.append("   folder, i.e. merge it so you end up with:")
+    lines.append("     <gateway>/data/config/resources/external/ignition/")
+    lines.append("       tag-group/%s/<GroupName>/config.json" % cfg.tag_provider)
+    lines.append("   For the Mini Docker gateway, copy the files into the")
+    lines.append("   container instead, e.g.:")
+    lines.append("     docker cp external ignition-gateway:/usr/local/bin/ignition/")
+    lines.append("       data/config/resources/")
+    lines.append("   (adjust the container name/path to your gateway).")
+    lines.append("3. Restart the gateway, or use its config scan, so it loads")
+    lines.append("   the new resources.")
+    lines.append("4. Confirm the groups appear under the %s tag provider."
+                 % cfg.tag_provider)
+    lines.append("")
+    lines.append("Groups loaded from external/ are immutable system")
+    lines.append("configuration: Ignition guarantees to load them and never")
+    lines.append("writes back to them. To change a rate, edit config.json")
+    lines.append("here, re-copy, and restart/scan again.")
+    lines.append("")
+    lines.append("Once the groups exist, import the tags (tags.json or")
+    lines.append("ignition_setup.py): every generated tag names its group in")
+    lines.append("its tagGroup property, so the tags poll at the group rate")
+    lines.append("instead of the 1000 ms Default rate.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _tag_group_files(cfg: Config) -> dict:
+    """The tag-group resource tree as {zip path: bytes}.
+
+    Shared by tag_groups_zip() and bundle_zip() so both downloads carry
+    identical files. Layout (verified against a real Ignition 8.3.10
+    gateway): dropping the external/ tree under
+    <gateway>/data/config/resources/ loads each group as immutable
+    config at data/config/resources/external/ignition/tag-group/
+    <provider>/<GroupName>/.
+    """
+    files = {}
+    for name, rate in TAG_GROUPS:
+        base = "tag-groups/external/ignition/tag-group/%s/%s" % (
+            cfg.tag_provider,
+            name,
+        )
+        config_json = {
+            "config": {
+                "mode": "Direct",
+                "oneShot": False,
+                "opcDataMode": "Subscribed",
+                "optWriteTimeout": 60000,
+                "optWrites": False,
+                "rate": rate,
+                "readAfterWrite": False,
+            }
+        }
+        resource_json = {
+            "scope": "A",
+            "version": 1,
+            "restricted": False,
+            "overridable": True,
+            "files": ["config.json"],
+            "attributes": {},
+        }
+        files[base + "/config.json"] = (
+            json.dumps(config_json, indent=2) + "\n"
+        ).encode("utf-8")
+        files[base + "/resource.json"] = (
+            json.dumps(resource_json, indent=2) + "\n"
+        ).encode("utf-8")
+    files["tag-groups/README.txt"] = _tag_groups_readme(cfg).encode("utf-8")
+    return files
+
+
+def tag_groups_zip(cfg: Config) -> bytes:
+    """Standalone zip of the tag-group resource tree + install README."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path, data in _tag_group_files(cfg).items():
+            zf.writestr(path, data)
+    return buf.getvalue()
+
+
 def bundle_zip(cfg: Config, sim_host: str) -> bytes:
     """All exports for the current config in one in-memory zip."""
     plans = build_plan(cfg)
@@ -227,4 +350,6 @@ def bundle_zip(cfg: Config, sim_host: str) -> bytes:
         zf.writestr("devices.json", json.dumps(devices_json(cfg), indent=2))
         zf.writestr("ignition_setup.py", ignition_setup_py(cfg, sim_host))
         zf.writestr("README.txt", _readme_txt(cfg, sim_host, plans))
+        for path, data in _tag_group_files(cfg).items():
+            zf.writestr(path, data)
     return buf.getvalue()

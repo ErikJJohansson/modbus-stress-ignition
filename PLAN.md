@@ -39,6 +39,14 @@ zero-hand-typing setup inside Ignition.
 4. **M4 — Scale check**: ◐ partial — 10 devices / 20,000 tags starts
    instantly and answers on all ports. Full 50,000-tag CPU/RAM and
    sustained-rate profiling still to do.
+5. **M5 — Benchmark reporting**: ✅ DONE Dec 8, 2026 — per-request
+   latency (avg/p95/max) and values read/written counters in stats,
+   `POST /api/stats/reset`, `GET /api/report` + `/api/report.md`
+   (profile + host + gateway info + derived poll-efficiency math,
+   definitions embedded), and the `modbus_stress.benchmark` CLI
+   runner with a `--compare` mode that warns when two runs are not
+   apples-to-apples. Purpose: compare Ignition performance across
+   different industrial PCs with identical profiles.
 
 Merged test suite: 46 tests, all passing (Dec 8, 2026). Two arbiter
 fixes during integration: a cross-chunk test expectation written

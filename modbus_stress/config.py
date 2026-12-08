@@ -15,6 +15,7 @@ class Config:
     value_update_ms: int = 250
     device_name_prefix: str = "Stress"
     tag_provider: str = "default"
+    tag_group: str = "Stress_250ms"
     opc_server: str = "Ignition OPC UA Server"
 
     def validate(self) -> list[str]:
@@ -42,6 +43,14 @@ class Config:
             )
         if self.value_update_ms < 1:
             problems.append("value_update_ms must be >= 1")
+        # Lazy import: plan.py imports Config from this module.
+        from .plan import TAG_GROUPS
+
+        valid_groups = [name for name, _rate in TAG_GROUPS] + ["Default"]
+        if self.tag_group not in valid_groups:
+            problems.append(
+                "tag_group must be one of: %s" % ", ".join(valid_groups)
+            )
         return problems
 
     def to_dict(self) -> dict:

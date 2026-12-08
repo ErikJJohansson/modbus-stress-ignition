@@ -43,6 +43,15 @@ class RegisterBank:
         self._input = [0] * plan.input_size
         self._coils = [False] * plan.coil_size
         self._discrete = [False] * plan.discrete_size
+        # Read-coverage marks: one byte per register/bit, set on every
+        # successful read. Used to prove which tags a client actually
+        # polled (see coverage()). Cleared by reset_read_marks().
+        self._read_marks = {
+            "holding": bytearray(plan.holding_size),
+            "input": bytearray(plan.input_size),
+            "coil": bytearray(plan.coil_size),
+            "discrete": bytearray(plan.discrete_size),
+        }
         # (area, address) -> monotonic time at which animation may resume
         self._hold_until: dict[tuple[str, int], float] = {}
         self.tick(0.0)
@@ -64,7 +73,32 @@ class RegisterBank:
                 raise ValueError(
                     f"{area} read {address}+{count} out of range (size {len(arr)})"
                 )
+            marks = self._read_marks[area]
+            marks[address : address + count] = b"\x01" * count
             return list(arr[address : address + count])
+
+    # -- read coverage ---------------------------------------------------
+
+    def reset_read_marks(self) -> None:
+        """Forget every read mark (a new stats window starts empty)."""
+        with self._lock:
+            for marks in self._read_marks.values():
+                marks[:] = bytes(len(marks))
+
+    def coverage(self) -> tuple[int, int]:
+        """(tags_fully_read, total_tags) since the last marks reset.
+
+        A tag counts as read only when *every* register it occupies
+        has been read — a 2-register tag needs both halves. Runs in
+        O(total registers); called only when stats are requested.
+        """
+        with self._lock:
+            read = 0
+            for tag in self.plan.tags:
+                marks = self._read_marks[tag.area]
+                if all(marks[tag.address : tag.address + tag.registers]):
+                    read += 1
+            return read, len(self.plan.tags)
 
     def write(self, area: str, address: int, values: list) -> None:
         if area not in ("holding", "coil"):

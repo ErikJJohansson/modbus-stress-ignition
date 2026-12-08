@@ -69,6 +69,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="bind host for Modbus listeners and web server")
     p.add_argument("--value-update-ms", type=int, default=Config.value_update_ms,
                    help="how often register values animate, in ms")
+    p.add_argument("--tag-group", default=Config.tag_group,
+                   help="Ignition tag group the generated tags poll at "
+                        "(Stress_100ms, Stress_250ms, Stress_500ms, Default)")
+    p.add_argument("--reports-dir", default="reports",
+                   help="directory where benchmark reports are stored and "
+                        "served from (default ./reports)")
+    p.add_argument("--gateway-url", default=None,
+                   help="base URL of the Ignition gateway under test "
+                        "(e.g. http://127.0.0.1:8088); when set, the "
+                        "dashboard shows a live Gateway card fed by "
+                        "GET /api/gateway")
+    p.add_argument("--gateway-process", default="ignition",
+                   help="command-line substring used to locate the "
+                        "gateway's process on this host for CPU/RSS "
+                        "sampling (default 'ignition')")
+    p.add_argument("--gateway-pid", type=int, default=None,
+                   help="explicit gateway process pid to sample "
+                        "(overrides --gateway-process)")
+    p.add_argument("--gateway-conf", default=None,
+                   help="path to the gateway's ignition.conf; its heap "
+                        "settings are shown in the dashboard Gateway card "
+                        "and in GET /api/gateway as gateway_config")
     p.add_argument("--no-autostart", action="store_true",
                    help="serve the web UI without starting the simulator")
     return p
@@ -82,6 +104,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         host=args.host,
         web_port=args.web_port,
         value_update_ms=args.value_update_ms,
+        tag_group=args.tag_group,
     )
 
 
@@ -96,7 +119,12 @@ def main(argv: list[str] | None = None) -> int:
 
     loop_thread = LoopThread().start()
     sim = Simulator(cfg)
-    httpd = make_server(sim, (cfg.host, cfg.web_port), loop_runner=loop_thread)
+    httpd = make_server(
+        sim, (cfg.host, cfg.web_port),
+        loop_runner=loop_thread, reports_dir=args.reports_dir,
+        gateway_url=args.gateway_url, gateway_process=args.gateway_process,
+        gateway_pid=args.gateway_pid, gateway_conf=args.gateway_conf,
+    )
     try:
         if not args.no_autostart:
             loop_thread.run(sim.start(), timeout=120)
@@ -104,7 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"modbus-stress web UI on http://{cfg.host}:{cfg.web_port} "
             f"(devices={cfg.device_count}, tags={cfg.total_tags}, "
-            f"base_port={cfg.base_port}, autostart={not args.no_autostart})",
+            f"base_port={cfg.base_port}, autostart={not args.no_autostart}, "
+            f"reports_dir={args.reports_dir}, gateway_url={args.gateway_url})",
             flush=True,
         )
         httpd.serve_forever()

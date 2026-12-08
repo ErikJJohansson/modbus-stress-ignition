@@ -30,6 +30,15 @@ class TestConfig(unittest.TestCase):
         d["bogus"] = 1
         self.assertEqual(Config.from_dict(d), cfg)
 
+    def test_tag_group_default_and_valid_choices(self):
+        self.assertEqual(Config().tag_group, "Stress_250ms")
+        for name in ("Stress_100ms", "Stress_250ms", "Stress_500ms", "Default"):
+            self.assertEqual(Config(tag_group=name).validate(), [], name)
+
+    def test_tag_group_bogus_fails_validation(self):
+        problems = Config(tag_group="Bogus").validate()
+        self.assertTrue(any("tag_group" in p for p in problems))
+
 
 class TestPlan(unittest.TestCase):
     def test_split_remainder_to_first_devices(self):
@@ -73,6 +82,13 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(device.input_size, 1)
         self.assertEqual(device.coil_size, 1)
         self.assertEqual(device.discrete_size, 1)
+
+    def test_all_tags_carry_config_tag_group(self):
+        for group in ("Stress_250ms", "Stress_100ms", "Default"):
+            plan = build_plan(Config(device_count=2, total_tags=12, tag_group=group))
+            for device in plan:
+                for tag in device.tags:
+                    self.assertEqual(tag.tag_group, group)
 
     def test_tag_names_and_opc_paths(self):
         (device,) = build_plan(Config(device_count=1, total_tags=6))

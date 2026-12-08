@@ -17,14 +17,352 @@ simulator is running.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import os
+import re
+import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import export as export_mod
+from . import report as report_mod
+from . import sweep as sweep_mod
 from .config import Config
-from .plan import build_plan
+from .gateway import GatewaySampler
+from .plan import TAG_GROUPS, build_plan
+
+# A report id is a bare filename stem (``<timestamp>-<label slug>``):
+# letters/digits plus . _ - and never a path separator or dot-dot.
+_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _valid_report_id(report_id: str) -> bool:
+    return bool(_REPORT_ID_RE.match(report_id)) and ".." not in report_id
+
+
+def _report_summary(report_id: str, report: dict) -> dict:
+    """Headline fields for one stored report (GET /api/reports list)."""
+    profile = report.get("profile") or {}
+    totals = (report.get("results") or {}).get("totals") or {}
+    derived = report.get("derived") or {}
+    return {
+        "id": report_id,
+        "label": report.get("label"),
+        "generated_at": report.get("generated_at"),
+        "duration_s": profile.get("duration_seconds"),
+        "total_requests": totals.get("requests"),
+        "avg_requests_per_sec": derived.get("avg_requests_per_sec"),
+        "values_read_per_sec": derived.get("values_read_per_sec"),
+        "poll_efficiency_pct": derived.get("poll_efficiency_pct"),
+        "error_rate_pct": derived.get("error_rate_pct"),
+        "gateway": report.get("gateway") or {},
+    }
+
+# ---------------------------------------------------------------------------
+# Dashboard-driven capacity sweeps (chunk J)
+#
+# The sweep runner drives the simulator through its own HTTP API
+# (PUT /api/config, GET /api/status, ...). That is safe here — and
+# only here — because the server is a ThreadingHTTPServer: every
+# request, including the runner's self-calls, is handled on its own
+# worker thread, so the background sweep thread can never deadlock
+# against the handler thread that started it.
+# ---------------------------------------------------------------------------
+
+
+def _default_sweep_runner_factory(sim, gateway, **kwargs):
+    return sweep_mod.SweepRunner(sim, gateway, **kwargs)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def validate_sweep_body(body: dict, default_gateway_url: str | None):
+    """Validate a POST /api/sweep/start body. Returns (config, None)
+    or (None, error_message). Field defaults mirror the sweep CLI;
+    step parsing/validation is sweep.parse_steps itself (not forked)."""
+    if not isinstance(body, dict):
+        return None, "sweep body must be a JSON object"
+
+    devices = body.get("devices", 50)
+    if isinstance(devices, bool) or not isinstance(devices, int) or devices < 1:
+        return None, "devices must be a positive integer"
+
+    steps_raw = body.get("steps", "10000,25000,50000,100000,250000")
+    if isinstance(steps_raw, list):
+        if not steps_raw or any(
+            isinstance(s, bool) or not isinstance(s, int) for s in steps_raw
+        ):
+            return None, "steps must be a comma-separated string or a list of integers"
+        steps_text = ",".join(str(s) for s in steps_raw)
+    elif isinstance(steps_raw, str):
+        steps_text = steps_raw
+    else:
+        return None, "steps must be a comma-separated string or a list of integers"
+    try:
+        steps = sweep_mod.parse_steps(steps_text, devices)
+        per_device_tags = sweep_mod.validate_step_ladder(steps, devices)
+    except ValueError as exc:
+        return None, str(exc)
+
+    tag_group = body.get("tag_group", "Stress_250ms")
+    valid_groups = [name for name, _rate in TAG_GROUPS] + ["Default"]
+    if tag_group not in valid_groups:
+        return None, (
+            f"tag_group must be one of: {', '.join(valid_groups)}"
+        )
+
+    def _number(name, default, minimum, exclusive):
+        value = body.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None, f"{name} must be a number"
+        if exclusive and not value > minimum:
+            return None, f"{name} must be > {minimum:g}"
+        if not exclusive and not value >= minimum:
+            return None, f"{name} must be >= {minimum:g}"
+        return float(value), None
+
+    threshold, err = _number("threshold", 95.0, 0, True)
+    if err:
+        return None, err
+    step_duration, err = _number("step_duration", 30.0, 0, True)
+    if err:
+        return None, err
+    settle_seconds, err = _number("settle_seconds", 20.0, 0, False)
+    if err:
+        return None, err
+
+    label = body.get("label", "sweep")
+    if not isinstance(label, str) or not label.strip():
+        return None, "label must be a non-empty string"
+
+    gateway_url = body.get("gateway_url") or default_gateway_url
+    if gateway_url is not None and not isinstance(gateway_url, str):
+        return None, "gateway_url must be a string"
+
+    return {
+        "steps": steps,
+        "devices": devices,
+        "tag_group": tag_group,
+        "threshold": threshold,
+        "step_duration": step_duration,
+        "settle_seconds": settle_seconds,
+        "label": label,
+        "gateway_url": gateway_url,
+        # Device gating (chunk L): the sweep's maximum
+        # configuration and its whole-device granularity, recorded
+        # in the status config alongside the run's own fields.
+        "max_total": steps[-1],
+        "per_device_tags": per_device_tags,
+    }, None
+
+
+def _strip_step_row(row: dict) -> dict:
+    """A sweep step row for the status JSON: the row exactly as it
+    lands in the sweep report, minus the embedded full benchmark
+    report (``report``) — that payload is megabytes at scale and
+    the status endpoint is polled every 2 s; the complete rows
+    live in the saved sweep report file."""
+    return {k: v for k, v in row.items() if k != "report"}
+
+
+class SweepControl:
+    """Status store + background-thread driver for dashboard sweeps.
+
+    One sweep at a time. The runner is built by ``runner_factory``
+    (tests inject a fake); it runs in a daemon thread and feeds
+    this store through the runner's progress callback. Gateway
+    credentials are read from the server process's environment at
+    start time — they are never accepted from the request body
+    and never stored in the status.
+    """
+
+    def __init__(self, server, runner_factory=None):
+        self._server = server
+        self._factory = runner_factory or _default_sweep_runner_factory
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop_event: threading.Event | None = None
+        self._status = self._idle_status()
+
+    @staticmethod
+    def _idle_status() -> dict:
+        return {
+            "state": "idle",
+            "config": None,
+            "current_step": None,
+            "steps": [],
+            "headline": None,
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+        }
+
+    @staticmethod
+    def auth_configured() -> bool:
+        return bool(os.environ.get("GATEWAY_COOKIE")) and bool(
+            os.environ.get("GATEWAY_CSRF_TOKEN")
+        )
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._status["state"] == "running"
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            status = copy.deepcopy(self._status)
+        return {
+            "available": True,
+            "auth_configured": self.auth_configured(),
+            **status,
+        }
+
+    def start(self, config: dict):
+        """Launch the sweep. Returns (True, snapshot) or
+        (False, error_message) when one is already running."""
+        with self._lock:
+            if self._status["state"] == "running":
+                return False, "a sweep is already running"
+            self._stop_event = threading.Event()
+            self._status = {
+                "state": "running",
+                "config": copy.deepcopy(config),
+                "current_step": None,
+                "steps": [],
+                "headline": None,
+                "error": None,
+                "started_at": _utc_now(),
+                "finished_at": None,
+            }
+            stop_event = self._stop_event
+        thread = threading.Thread(
+            target=self._run_thread,
+            args=(config, stop_event),
+            name="modbus-stress-sweep",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return True, self.snapshot()
+
+    def stop(self):
+        """Request a graceful stop. Returns (True, snapshot) or
+        (False, error_message) when nothing is running."""
+        with self._lock:
+            if self._status["state"] != "running" or self._stop_event is None:
+                return False, "no sweep is running"
+            self._stop_event.set()
+        return True, self.snapshot()
+
+    def shutdown(self) -> None:
+        """Server close: ask any running sweep to stop and give
+        its thread a brief chance to wind down (it is a daemon
+        thread, so a slow gateway call can never hang shutdown)."""
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout=5)
+
+    # -- background thread -----------------------------------------------------
+    def _run_thread(self, config: dict, stop_event: threading.Event):
+        server = self._server
+        try:
+            gw_headers = {}
+            if os.environ.get("GATEWAY_COOKIE"):
+                gw_headers["Cookie"] = os.environ["GATEWAY_COOKIE"]
+            if os.environ.get("GATEWAY_CSRF_TOKEN"):
+                gw_headers["X-CSRF-Token"] = os.environ["GATEWAY_CSRF_TOKEN"]
+            sim_client = sweep_mod.HttpClient(server.self_url)
+            gateway_client = sweep_mod.HttpClient(
+                config["gateway_url"], headers=gw_headers
+            )
+            runner = self._factory(
+                sim_client, gateway_client,
+                sim_url=server.self_url,
+                gateway_url=config["gateway_url"],
+                devices=config["devices"],
+                tag_group=config["tag_group"],
+                step_duration=config["step_duration"],
+                settle_seconds=config["settle_seconds"],
+                threshold=config["threshold"],
+                label=config["label"],
+                env=os.environ,
+                stop_event=stop_event,
+                progress=self._on_progress,
+                log=lambda *args: None,
+            )
+            sweep, _ok = runner.run(list(config["steps"]))
+        except Exception as exc:  # runner construction / unexpected failure
+            self._finish_error(exc)
+            return
+        save_error = None
+        try:
+            sweep_mod.save_sweep(sweep, server.reports_dir)
+        except Exception as exc:
+            save_error = f"sweep finished but saving its report failed: {exc}"
+        self._finish(sweep, save_error)
+
+    def _on_progress(self, snap: dict) -> None:
+        event = snap.get("event")
+        with self._lock:
+            if event == "step_started":
+                self._status["current_step"] = {
+                    "tags": snap.get("total_tags"),
+                    "index": snap.get("index"),
+                    "total_steps": snap.get("total_steps"),
+                }
+            elif event == "step_completed":
+                row = snap.get("step")
+                if isinstance(row, dict):
+                    self._status["steps"].append(_strip_step_row(row))
+                self._status["current_step"] = None
+
+    def _finish(self, sweep: dict, save_error: str | None = None) -> None:
+        state = sweep.get("state") or "completed"
+        error = None
+        if state == "completed":
+            web_state = "completed"
+        elif state == "stopped":
+            web_state = "stopped"
+        elif sweep.get("aborted"):
+            web_state = "aborted"
+            error = (sweep["aborted"] or {}).get("reason")
+        else:
+            web_state = "failed"
+            failed = next(
+                (r for r in sweep.get("steps", [])
+                 if r.get("status") == "failed"),
+                None,
+            )
+            error = (failed or {}).get("failure_reason") or "sweep failed"
+        if save_error:
+            error = f"{error} ({save_error})" if error else save_error
+        with self._lock:
+            # The finished sweep dict is authoritative for the rows
+            # (a runner that skips progress events still lands them).
+            self._status["steps"] = [
+                _strip_step_row(r) for r in sweep.get("steps", [])
+            ]
+            self._status["state"] = web_state
+            self._status["headline"] = sweep.get("headline")
+            self._status["error"] = error
+            self._status["current_step"] = None
+            self._status["finished_at"] = _utc_now()
+
+    def _finish_error(self, exc: Exception) -> None:
+        with self._lock:
+            self._status["state"] = "failed"
+            self._status["error"] = f"{type(exc).__name__}: {exc}"
+            self._status["current_step"] = None
+            self._status["finished_at"] = _utc_now()
+
 
 # ---------------------------------------------------------------------------
 # Dashboard (single self-contained page; __TOKENS__ filled at render time)
@@ -43,6 +381,9 @@ _DASHBOARD = """<!DOCTYPE html>
           padding: 1rem 1.2rem; margin-bottom: 1rem; }
   label { display: inline-block; min-width: 11rem; margin: .25rem 0; }
   input[type=number] { width: 8rem; padding: .3rem; }
+  input[type=text] { width: 20rem; padding: .3rem; }
+  select { padding: .3rem; }
+  button:disabled { background: #9db4c8; cursor: default; }
   button { padding: .45rem 1rem; margin-right: .5rem; border: 0; border-radius: 6px;
            background: #1463d8; color: #fff; cursor: pointer; }
   button.stop { background: #b3261e; } button.neutral { background: #5a6b7c; }
@@ -86,6 +427,60 @@ Status: <strong id="runstate">?</strong></p>
   </table>
 </div>
 
+__GATEWAY_CARD__
+<div class="card">
+  <h2>Capacity sweep</h2>
+  <p class="muted">Step the tag count upward at a fixed tag-group rate
+  and report the max sustainable values/s (docs/SETUP.md §7). The
+  gateway tag tree is built once at the largest step; each step then
+  enables only the devices it needs (device gating — steps are whole
+  devices, so every step must be a multiple of the per-device tag
+  count). The sweep drives this server's own API and the gateway's;
+  it only touches Stress devices and the StressSim tag tree.</p>
+  <p id="sweepauth" class="muted" style="display:none">Gateway auth not
+  configured — set GATEWAY_COOKIE and GATEWAY_CSRF_TOKEN in the server's
+  environment</p>
+  <form id="sweepform">
+    <label>Steps (tags) <input type="text" id="sweep_steps" value="10000,25000,50000,100000,250000"></label><br>
+    <label>Devices <input type="number" id="sweep_devices" min="1" value="50"></label><br>
+    <label>Tag group <select id="sweep_tag_group">
+      <option>Stress_100ms</option>
+      <option selected>Stress_250ms</option>
+      <option>Stress_500ms</option>
+      <option>Default</option>
+    </select></label><br>
+    <label>Threshold (%) <input type="number" id="sweep_threshold" min="1" max="100" step="any" value="95"></label><br>
+    <label>Step duration (s) <input type="number" id="sweep_step_duration" min="1" step="any" value="30"></label><br>
+    <label>Settle (s) <input type="number" id="sweep_settle" min="0" step="any" value="20"></label><br>
+    <label>Label <input type="text" id="sweep_label" value="sweep"></label><br>
+    <label>Gateway URL <input type="text" id="sweep_gateway_url" placeholder="blank = server default"></label><br>
+    <p>
+      <button type="submit" id="btn-sweep-start">Start sweep</button>
+      <button type="button" id="btn-sweep-stop" class="stop">Stop sweep</button>
+    </p>
+    <p id="sweepstatus" class="muted">idle</p>
+  </form>
+  <table>
+    <thead><tr><th>Tags</th><th>Values read/s</th><th>Efficiency</th>
+    <th>Effective interval (ms)</th><th>Errors</th><th>Status</th></tr></thead>
+    <tbody id="sweeprows"></tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Benchmark reports</h2>
+  <p><button type="button" id="btn-reports" class="neutral">Refresh reports</button>
+     <span class="muted">Stored on this server — newest first. The benchmark
+     CLI uploads each run here automatically.</span></p>
+  <table>
+    <thead><tr><th>Label</th><th>Generated</th><th>Duration (s)</th>
+    <th>Requests</th><th>Req/s</th><th>Values read/s</th><th>Efficiency</th>
+    <th>Error %</th><th></th></tr></thead>
+    <tbody id="reportrows"></tbody>
+  </table>
+  <div id="reportdetail"></div>
+</div>
+
 <div class="card">
   <h2>Ignition imports (generated from the current config)</h2>
   <p>
@@ -93,6 +488,7 @@ Status: <strong id="runstate">?</strong></p>
     <a class="dl" href="/api/export/tags.csv">tags.csv</a>
     <a class="dl" href="/api/export/devices.json">devices.json</a>
     <a class="dl" href="/api/export/ignition_setup.py">ignition_setup.py</a>
+    <a class="dl" href="/api/export/tag-groups.zip">tag-groups.zip</a>
     <a class="dl" href="/api/export/bundle.zip">bundle.zip</a>
   </p>
   <p class="muted">Tip: add <code>?sim_host=&lt;ip-ignition-can-reach&gt;</code>
@@ -125,7 +521,196 @@ for (const [id, action] of [['btn-start','start'],['btn-stop','stop'],['btn-rest
   });
 }
 function fmt(n) { return (n === null || n === undefined) ? '—' : n; }
+function esc(s) { return String(s === null || s === undefined ? '' : s)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function num(n, digits) { return (n === null || n === undefined) ? '—' : Number(n).toFixed(digits); }
+async function loadReports() {
+  try {
+    const d = await api('GET', '/api/reports');
+    const rows = document.getElementById('reportrows');
+    if (!d.reports.length) {
+      rows.innerHTML = '<tr><td colspan="9" class="muted">No reports stored yet.</td></tr>';
+      return;
+    }
+    rows.innerHTML = d.reports.map(r =>
+      '<tr><td>' + esc(r.label) + '</td><td>' + esc(r.generated_at) + '</td><td>' +
+      num(r.duration_s, 1) + '</td><td>' + fmt(r.total_requests) + '</td><td>' +
+      num(r.avg_requests_per_sec, 1) + '</td><td>' + num(r.values_read_per_sec, 1) +
+      '</td><td>' + num(r.poll_efficiency_pct, 2) + '%</td><td>' +
+      num(r.error_rate_pct, 3) + '</td>' +
+      '<td><button type="button" class="neutral" data-report="' + esc(r.id) +
+      '">View</button></td></tr>').join('');
+    for (const btn of rows.querySelectorAll('button[data-report]'))
+      btn.addEventListener('click', () => viewReport(btn.dataset.report));
+  } catch (e) { /* transient; Refresh button retries */ }
+}
+async function viewReport(id) {
+  const box = document.getElementById('reportdetail');
+  try {
+    const r = await api('GET', '/api/reports/' + encodeURIComponent(id));
+    const p = r.profile || {}, t = (r.results || {}).totals || {}, d = r.derived || {};
+    const lat = t.latency_ms || {};
+    const profRows = Object.keys(p).map(k =>
+      '<tr><td>' + esc(k) + '</td><td>' + esc(p[k]) + '</td></tr>').join('');
+    const gw = r.gateway || {};
+    const gwText = Object.keys(gw).length
+      ? Object.keys(gw).map(k => esc(k) + ': ' + esc(gw[k])).join(', ') : '—';
+    const sc = r.scorecard || {};
+    const scRow = (name, v) => (v === null || v === undefined) ? '' :
+      '<tr><td>' + name + '</td><td>' + v + '</td></tr>';
+    const scorecardHtml = !Object.keys(sc).length ? '' :
+      '<h2>Scorecard</h2>' +
+      (sc.verdict ? '<p><strong>Verdict:</strong> ' + esc(sc.verdict) + '</p>' : '') +
+      '<table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>' +
+      scRow('Values read/s', num(sc.values_read_per_sec, 2)) +
+      scRow('Poll efficiency', (sc.poll_efficiency_pct === null || sc.poll_efficiency_pct === undefined) ? null :
+        num(sc.poll_efficiency_pct, 2) + '%' +
+        ((sc.effective_update_interval_ms === null || sc.effective_update_interval_ms === undefined) ? '' :
+          ' (effective interval ' + num(sc.effective_update_interval_ms, 1) + ' ms)')) +
+      scRow('Worst-window values/s', num(sc.worst_bucket_values_per_sec, 2)) +
+      scRow('Tag coverage', (sc.coverage_pct === null || sc.coverage_pct === undefined) ? null :
+        num(sc.coverage_pct, 2) + '%') +
+      scRow('Errors', (sc.errors === null || sc.errors === undefined) ? null :
+        sc.errors + ' (' + num(sc.error_rate_pct, 3) + '%)') +
+      scRow('Gateway CPU peak', (sc.gateway_cpu_pct_peak === null || sc.gateway_cpu_pct_peak === undefined) ? null :
+        num(sc.gateway_cpu_pct_peak, 1) + '%') +
+      scRow('Gateway memory peak', (sc.gateway_rss_bytes_peak === null || sc.gateway_rss_bytes_peak === undefined) ? null :
+        fmtBytes(sc.gateway_rss_bytes_peak)) +
+      scRow('Gateway ping p95', (sc.gateway_ping_ms_p95 === null || sc.gateway_ping_ms_p95 === undefined) ? null :
+        num(sc.gateway_ping_ms_p95, 2) + ' ms') +
+      '</tbody></table>';
+    box.innerHTML =
+      '<h2>Report — ' + esc(r.label) + '</h2>' +
+      '<p class="muted">Generated ' + esc(r.generated_at) + ' · gateway: ' + gwText +
+      ' · <a href="/api/reports/' + encodeURIComponent(id) + '.md">raw Markdown</a></p>' +
+      scorecardHtml +
+      '<table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>' +
+      '<tr><td>Duration (s)</td><td>' + num(p.duration_seconds, 2) + '</td></tr>' +
+      '<tr><td>Total requests</td><td>' + fmt(t.requests) + '</td></tr>' +
+      '<tr><td>Avg requests/s</td><td>' + num(d.avg_requests_per_sec, 2) + '</td></tr>' +
+      '<tr><td>Values read/s</td><td>' + num(d.values_read_per_sec, 2) + '</td></tr>' +
+      '<tr><td>Poll efficiency</td><td>' + num(d.poll_efficiency_pct, 2) + '%</td></tr>' +
+      '<tr><td>Errors</td><td>' + fmt(t.errors) + ' (' + num(d.error_rate_pct, 3) + '%)</td></tr>' +
+      '<tr><td>Latency avg / p95 / max (ms)</td><td>' + num(lat.avg, 3) + ' / ' +
+      num(lat.p95, 3) + ' / ' + num(lat.max, 3) + '</td></tr>' +
+      '</tbody></table>' +
+      '<h2>Profile</h2>' +
+      '<table><thead><tr><th>Setting</th><th>Value</th></tr></thead><tbody>' +
+      profRows + '</tbody></table>' +
+      (() => {
+        const c = r.gateway_config || {};
+        const bits = [];
+        if (c.version) bits.push('Ignition ' + esc(c.version));
+        if (c.runtime_version) bits.push('Java ' + esc(c.runtime_version));
+        if (c.os) bits.push(esc(c.os));
+        if (c.heap_max_mb !== null && c.heap_max_mb !== undefined)
+          bits.push('heap max ' + c.heap_max_mb + ' MB' +
+            (c.heap_source ? ' (' + esc(c.heap_source) + ')' : ''));
+        if (c.host_cpu_count) bits.push(c.host_cpu_count + ' cores');
+        if (c.host_ram_bytes) bits.push(fmtBytes(c.host_ram_bytes) + ' RAM');
+        return bits.length ?
+          '<p class="muted">Gateway config: ' + bits.join(' · ') + '</p>' : '';
+      })();
+  } catch (err) { box.innerHTML = '<p class="muted">Error: ' + esc(err.message) + '</p>'; }
+}
+document.getElementById('btn-reports').addEventListener('click', loadReports);
+loadReports();
+let sweepTimer = null;
+function renderSweep(d) {
+  document.getElementById('sweepauth').style.display =
+    d.auth_configured ? 'none' : '';
+  document.getElementById('btn-sweep-start').disabled =
+    !d.auth_configured || d.state === 'running';
+  document.getElementById('btn-sweep-stop').disabled = d.state !== 'running';
+  let line = 'State: ' + d.state;
+  if (d.current_step) line += ' · step ' + (d.current_step.index + 1) +
+    ' of ' + d.current_step.total_steps + ' (' + fmt(d.current_step.tags) +
+    ' tags)';
+  if (d.headline && d.headline.statement) line += ' · ' + d.headline.statement;
+  if (d.error) line += ' · error: ' + d.error;
+  document.getElementById('sweepstatus').textContent = line;
+  document.getElementById('sweeprows').innerHTML = (d.steps || []).map(r =>
+    '<tr><td>' + fmt(r.total_tags) + '</td><td>' +
+    num(r.values_read_per_sec, 1) + '</td><td>' +
+    (r.poll_efficiency_pct === null || r.poll_efficiency_pct === undefined
+      ? '—' : num(r.poll_efficiency_pct, 2) + '%') + '</td><td>' +
+    num(r.effective_update_interval_ms, 1) + '</td><td>' + fmt(r.errors) +
+    '</td><td>' + esc(r.status) +
+    (r.failure_reason ? ': ' + esc(r.failure_reason) : '') +
+    '</td></tr>').join('');
+}
+async function refreshSweep() {
+  try {
+    const d = await api('GET', '/api/sweep');
+    renderSweep(d);
+    return d.state;
+  } catch (e) { return null; }
+}
+function sweepEnsurePolling() {
+  if (sweepTimer !== null) return;
+  sweepTimer = setInterval(async () => {
+    const state = await refreshSweep();
+    if (state !== 'running' && sweepTimer !== null) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
+      loadReports();  // the finished sweep's files land in the store
+    }
+  }, 2000);
+}
+document.getElementById('sweepform').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const gwUrl = document.getElementById('sweep_gateway_url').value.trim();
+  const body = {
+    steps: document.getElementById('sweep_steps').value,
+    devices: parseInt(document.getElementById('sweep_devices').value, 10),
+    tag_group: document.getElementById('sweep_tag_group').value,
+    threshold: parseFloat(document.getElementById('sweep_threshold').value),
+    step_duration: parseFloat(document.getElementById('sweep_step_duration').value),
+    settle_seconds: parseFloat(document.getElementById('sweep_settle').value),
+    label: document.getElementById('sweep_label').value,
+  };
+  if (gwUrl) body.gateway_url = gwUrl;
+  try {
+    renderSweep(await api('POST', '/api/sweep/start', body));
+    sweepEnsurePolling();
+  } catch (err) {
+    document.getElementById('sweepstatus').textContent = 'Error: ' + err.message;
+  }
+});
+document.getElementById('btn-sweep-stop').addEventListener('click', async () => {
+  try { renderSweep(await api('POST', '/api/sweep/stop')); }
+  catch (err) {
+    document.getElementById('sweepstatus').textContent = 'Error: ' + err.message;
+  }
+});
+refreshSweep().then(state => { if (state === 'running') sweepEnsurePolling(); });
+function fmtBytes(n) {
+  if (n === null || n === undefined) return '—';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let v = Number(n), i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i ? 2 : 0) + ' ' + units[i];
+}
+async function refreshGateway() {
+  const el = document.getElementById('gwinfo');
+  if (!el) return;
+  try {
+    const g = await api('GET', '/api/gateway');
+    el.textContent =
+      'State: ' + fmt(g.state) +
+      ' · StatusPing: ' + num(g.ping_ms, 1) + ' ms' +
+      ' · Trial left: ' + fmt(g.trial_seconds_left) + ' s' +
+      ' · Process: ' + (g.proc_pid ? ('pid ' + g.proc_pid) : 'not found on this host') +
+      ' · Process CPU: ' + num(g.proc_cpu_pct, 1) + '%' +
+      ' · Process RSS: ' + fmtBytes(g.proc_rss_bytes) +
+      ((g.gateway_config && g.gateway_config.heap_max_mb !== null &&
+        g.gateway_config.heap_max_mb !== undefined)
+        ? ' · Heap max: ' + g.gateway_config.heap_max_mb + ' MB' : '') +
+      ' · sampled: ' + fmt(g.sampled_at);
+  } catch (e) { /* transient; next poll retries */ }
+}
 async function refresh() {
+  refreshGateway();
   try {
     const s = await api('GET', '/api/stats');
     const t = s.totals;
@@ -150,12 +735,27 @@ setInterval(refresh, 2000);
 """
 
 
-def render_dashboard(cfg: Config) -> str:
+# Shown only when the server was started with --gateway-url: live
+# gateway health from GET /api/gateway (fed by a background sampler).
+_GATEWAY_CARD = """<div class="card">
+  <h2>Gateway under test — live</h2>
+  <p id="gwinfo" class="muted">loading…</p>
+  <p class="muted">State, StatusPing latency and trial clock come from
+  the gateway itself; process CPU/RSS come from same-host sampling of
+  the gateway's Java process (bare-metal style) and stay blank when
+  the process isn't visible from this host.</p>
+</div>
+
+"""
+
+
+def render_dashboard(cfg: Config, gateway_enabled: bool = False) -> str:
     return (
         _DASHBOARD.replace("__DEVICE_COUNT__", str(cfg.device_count))
         .replace("__TOTAL_TAGS__", str(cfg.total_tags))
         .replace("__BASE_PORT__", str(cfg.base_port))
         .replace("__VALUE_UPDATE_MS__", str(cfg.value_update_ms))
+        .replace("__GATEWAY_CARD__", _GATEWAY_CARD if gateway_enabled else "")
     )
 
 
@@ -170,14 +770,149 @@ class WebHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, sim, loop_runner):
+    def __init__(self, server_address, sim, loop_runner, reports_dir=None,
+                 gateway_url=None, gateway_process="ignition",
+                 gateway_pid=None, gateway_sampler=None, gateway_conf=None,
+                 sweep_runner_factory=None):
         """loop_runner: object with run(coro, timeout=None) -> result,
         e.g. app.LoopThread; or an asyncio loop (run_coroutine_threadsafe
-        is used); or None (a private LoopThread is created lazily)."""
+        is used); or None (a private LoopThread is created lazily).
+
+        reports_dir: directory holding stored benchmark reports
+        (``<id>.json`` + ``<id>.md`` pairs); default ./reports.
+        It is read fresh on every request, so report files dropped in
+        externally appear without a restart.
+
+        gateway_url/process/pid: when gateway_url is set, a background
+        GatewaySampler (5 s interval) polls the gateway under test and
+        GET /api/gateway serves its latest sample; the dashboard grows
+        a Gateway card. gateway_sampler injects a prebuilt sampler
+        (tests); it wins over the URL arguments. gateway_url is also
+        the default target for dashboard-launched sweeps.
+
+        sweep_runner_factory: builds the SweepRunner for dashboard
+        sweeps (tests inject a fake); defaults to the real runner."""
         self.sim = sim
         self.loop_runner = loop_runner
+        self.reports_dir = Path(reports_dir) if reports_dir else Path("reports")
+        self.gateway_url = gateway_url
         self.sim_started_at: float | None = None
         super().__init__(server_address, _Handler)
+        # The address this server is actually bound to, as a loopback
+        # URL — the sweep runner's sim client points here (its
+        # self-calls are safe: ThreadingHTTPServer, one thread per
+        # request).
+        self.self_url = f"http://127.0.0.1:{self.server_address[1]}"
+        self.sweep_control = SweepControl(
+            self, runner_factory=sweep_runner_factory
+        )
+        self.gateway_sampler = gateway_sampler
+        if self.gateway_sampler is None and gateway_url:
+            self.gateway_sampler = GatewaySampler(
+                gateway_url=gateway_url,
+                process_match=gateway_process,
+                process_pid=gateway_pid,
+                interval=5.0,
+                gateway_conf=gateway_conf,
+            ).start()
+
+    def server_close(self):
+        if getattr(self, "sweep_control", None) is not None:
+            try:
+                self.sweep_control.shutdown()
+            except Exception:
+                pass
+        if getattr(self, "gateway_sampler", None) is not None:
+            try:
+                self.gateway_sampler.stop()
+            except Exception:
+                pass
+            self.gateway_sampler = None
+        super().server_close()
+
+    # -- live gateway view ----------------------------------------------------
+    def gateway_dict(self) -> dict | None:
+        """Latest gateway sample in /api/gateway shape, or None when
+        gateway monitoring is not configured on this server."""
+        sampler = getattr(self, "gateway_sampler", None)
+        if sampler is None:
+            return None
+        latest = sampler.latest or {}
+        result = {
+            "state": latest.get("state"),
+            "ping_ms": latest.get("ping_ms"),
+            "trial_seconds_left": latest.get("trial_s"),
+            "proc_pid": latest.get("proc_pid"),
+            "proc_cpu_pct": latest.get("proc_cpu_pct"),
+            "proc_rss_bytes": latest.get("proc_rss_bytes"),
+            "sampled_at": latest.get("sampled_at"),
+        }
+        config_fn = getattr(sampler, "gateway_config", None)
+        if callable(config_fn):
+            try:
+                result["gateway_config"] = config_fn()
+            except Exception:
+                pass  # static config is additive; never fail the sample
+        return result
+
+    # -- stored benchmark reports ---------------------------------------------
+    def list_reports(self) -> list[dict]:
+        """Headline summaries of every parseable report, newest first."""
+        summaries = []
+        try:
+            paths = sorted(self.reports_dir.glob("*.json"))
+        except OSError:
+            return summaries
+        for path in paths:
+            try:
+                report = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue  # malformed report file: skip, never a 500
+            if not isinstance(report, dict):
+                continue
+            summaries.append(_report_summary(path.stem, report))
+        summaries.sort(
+            key=lambda s: (str(s.get("generated_at") or ""), s["id"]),
+            reverse=True,
+        )
+        return summaries
+
+    def read_report(self, report_id: str) -> dict | None:
+        """Full report JSON for an id, or None if there is no such file."""
+        path = self.reports_dir / f"{report_id}.json"
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return report if isinstance(report, dict) else None
+
+    def read_report_markdown(self, report_id: str) -> str | None:
+        """Stored Markdown rendering for an id (rendered on the fly from
+        the JSON if the .md half of the pair is missing)."""
+        path = self.reports_dir / f"{report_id}.md"
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError:
+            pass
+        report = self.read_report(report_id)
+        if report is None:
+            return None
+        try:
+            return report_mod.render_markdown(report)
+        except (KeyError, TypeError):
+            return None
+
+    def save_report(self, report: dict) -> dict:
+        """Store a report dict as <stem>.json + <stem>.md; return its summary."""
+        stem = report_mod.report_stem(report)
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        (self.reports_dir / f"{stem}.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+        (self.reports_dir / f"{stem}.md").write_text(
+            report_mod.render_markdown(report), encoding="utf-8"
+        )
+        return _report_summary(stem, report)
 
     # -- async bridging -----------------------------------------------------
     def run_sim_coro(self, coro, timeout: float | None = 120):
@@ -249,7 +984,14 @@ class WebHTTPServer(ThreadingHTTPServer):
         plans = self.current_plans()
         registry = getattr(self.sim, "stats", None)
         if registry is not None and hasattr(registry, "snapshot_all"):
-            return registry.snapshot_all(plans)
+            data = registry.snapshot_all(plans)
+            coverage_fn = getattr(self.sim, "coverage", None)
+            if callable(coverage_fn):
+                try:
+                    data["coverage"] = coverage_fn()
+                except Exception:
+                    pass  # coverage is additive; never fail stats over it
+            return data
         return {
             "totals": {
                 "requests": 0,
@@ -257,7 +999,11 @@ class WebHTTPServer(ThreadingHTTPServer):
                 "reads": 0,
                 "writes": 0,
                 "errors": 0,
+                "values_returned": 0,
+                "values_written": 0,
+                "latency_ms": {"avg": 0.0, "p95": 0.0, "max": 0.0},
                 "active_connections": 0,
+                "total_connections": 0,
             },
             "devices": [
                 {
@@ -276,16 +1022,31 @@ class WebHTTPServer(ThreadingHTTPServer):
         }
 
 
-def make_server(sim, server_address, loop_runner=None) -> WebHTTPServer:
+def make_server(sim, server_address, loop_runner=None, reports_dir=None,
+                gateway_url=None, gateway_process="ignition", gateway_pid=None,
+                gateway_sampler=None, gateway_conf=None,
+                sweep_runner_factory=None) -> WebHTTPServer:
     """Build (but do not start) the web server for a Simulator instance."""
-    return WebHTTPServer(server_address, sim, loop_runner)
+    return WebHTTPServer(
+        server_address, sim, loop_runner, reports_dir=reports_dir,
+        gateway_url=gateway_url, gateway_process=gateway_process,
+        gateway_pid=gateway_pid, gateway_sampler=gateway_sampler,
+        gateway_conf=gateway_conf, sweep_runner_factory=sweep_runner_factory,
+    )
 
 
 # ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
 
-_EXPORTS = {"tags.json", "tags.csv", "devices.json", "ignition_setup.py", "bundle.zip"}
+_EXPORTS = {
+    "tags.json",
+    "tags.csv",
+    "devices.json",
+    "ignition_setup.py",
+    "tag-groups.zip",
+    "bundle.zip",
+}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -359,8 +1120,43 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/":
                 if method != "GET":
                     return self._error(405, "method not allowed")
-                body = render_dashboard(self.server.sim.config).encode("utf-8")
+                body = render_dashboard(
+                    self.server.sim.config,
+                    gateway_enabled=self.server.gateway_sampler is not None,
+                ).encode("utf-8")
                 return self._send(200, body, "text/html; charset=utf-8")
+
+            if path == "/api/gateway":
+                if method != "GET":
+                    return self._error(405, "method not allowed")
+                gateway = self.server.gateway_dict()
+                if gateway is None:
+                    return self._error(
+                        404,
+                        "gateway monitoring is not configured on this "
+                        "server (start it with --gateway-url)",
+                    )
+                return self._send_json(200, gateway)
+
+            if path == "/api/sweep":
+                if method != "GET":
+                    return self._error(405, "method not allowed")
+                return self._send_json(
+                    200, self.server.sweep_control.snapshot()
+                )
+
+            if path == "/api/sweep/start":
+                if method != "POST":
+                    return self._error(405, "method not allowed")
+                return self._sweep_start()
+
+            if path == "/api/sweep/stop":
+                if method != "POST":
+                    return self._error(405, "method not allowed")
+                ok, result = self.server.sweep_control.stop()
+                if not ok:
+                    return self._error(409, result)
+                return self._send_json(200, result)
 
             if path == "/api/config":
                 if method == "GET":
@@ -384,6 +1180,35 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._error(405, "method not allowed")
                 return self._stats(query)
 
+            if path == "/api/stats/reset":
+                if method != "POST":
+                    return self._error(405, "method not allowed")
+                return self._stats_reset()
+
+            if path == "/api/report":
+                if method != "GET":
+                    return self._error(405, "method not allowed")
+                return self._report(query, markdown=False)
+
+            if path == "/api/report.md":
+                if method != "GET":
+                    return self._error(405, "method not allowed")
+                return self._report(query, markdown=True)
+
+            if path == "/api/reports":
+                if method == "GET":
+                    return self._send_json(
+                        200, {"reports": self.server.list_reports()}
+                    )
+                if method == "POST":
+                    return self._post_report()
+                return self._error(405, "method not allowed")
+
+            if path.startswith("/api/reports/"):
+                if method != "GET":
+                    return self._error(405, "method not allowed")
+                return self._get_stored_report(path[len("/api/reports/"):])
+
             if path.startswith("/api/export/"):
                 if method != "GET":
                     return self._error(405, "method not allowed")
@@ -399,6 +1224,37 @@ class _Handler(BaseHTTPRequestHandler):
             return self._error(500, f"{type(exc).__name__}: {exc}")
 
     # -- endpoints -------------------------------------------------------------
+    def _sweep_start(self):
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._error(400, f"invalid JSON body: {exc}")
+        if not isinstance(body, dict):
+            return self._error(400, "sweep body must be a JSON object")
+        control = self.server.sweep_control
+        if control.is_running():
+            return self._error(409, "a sweep is already running")
+        config, err = validate_sweep_body(body, self.server.gateway_url)
+        if err:
+            return self._error(400, err)
+        if not control.auth_configured():
+            return self._error(
+                400,
+                "gateway auth not configured: GATEWAY_COOKIE and "
+                "GATEWAY_CSRF_TOKEN must both be set in the server's "
+                "environment",
+            )
+        if not config["gateway_url"]:
+            return self._error(
+                400,
+                "gateway_url is required: pass it in the request body "
+                "or start the server with --gateway-url",
+            )
+        ok, result = control.start(config)
+        if not ok:
+            return self._error(409, result)
+        return self._send_json(202, result)
+
     def _get_config(self):
         data = self.server.sim.config.to_dict()
         data["running"] = bool(self.server.sim.running)
@@ -448,6 +1304,71 @@ class _Handler(BaseHTTPRequestHandler):
             return self._error(500, f"{action} failed: {exc}")
         self._send_json(200, srv.status_dict())
 
+    def _stats_reset(self):
+        sim = self.server.sim
+        if hasattr(sim, "reset_stats"):
+            sim.reset_stats()
+        elif getattr(sim, "stats", None) is not None:
+            sim.stats.reset()
+        self._send_json(200, self.server.status_dict())
+
+    def _report(self, query: dict, markdown: bool):
+        sim = self.server.sim
+        started = getattr(sim, "stats_started_at", None)
+        if started is None:
+            started = self.server.sim_started_at
+        duration = max(time.time() - started, 0.0) if started else 0.0
+        label = query.get("label", ["run"])[0] or "run"
+        gateway_info = {}
+        for param, key in (
+            ("gateway_label", "label"),
+            ("gateway_version", "version"),
+            ("gateway_host", "host"),
+        ):
+            value = query.get(param, [None])[0]
+            if value:
+                gateway_info[key] = value
+        report = report_mod.build_report(sim, duration, label, gateway_info)
+        if markdown:
+            body = report_mod.render_markdown(report).encode("utf-8")
+            return self._send(
+                200, body, "text/plain; charset=utf-8", "report.md"
+            )
+        self._send_json(200, report)
+
+    def _get_stored_report(self, rest: str):
+        markdown = rest.endswith(".md")
+        report_id = rest[:-3] if markdown else rest
+        if not _valid_report_id(report_id):
+            return self._error(404, f"unknown report: {rest}")
+        if markdown:
+            text = self.server.read_report_markdown(report_id)
+            if text is None:
+                return self._error(404, f"unknown report: {report_id}")
+            return self._send(200, text.encode("utf-8"), "text/markdown; charset=utf-8")
+        report = self.server.read_report(report_id)
+        if report is None:
+            return self._error(404, f"unknown report: {report_id}")
+        self._send_json(200, report)
+
+    def _post_report(self):
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._error(400, f"invalid JSON body: {exc}")
+        if not isinstance(body, dict):
+            return self._error(400, "report body must be a JSON object")
+        missing = [k for k in report_mod.REQUIRED_KEYS if k not in body]
+        if missing:
+            return self._error(
+                400, f"report is missing required keys: {', '.join(missing)}"
+            )
+        try:
+            summary = self.server.save_report(body)
+        except (KeyError, TypeError, ValueError) as exc:
+            return self._error(400, f"report could not be stored: {exc}")
+        self._send_json(201, summary)
+
     def _stats(self, query: dict):
         data = self.server.stats_dict()
         device = query.get("device", [None])[0]
@@ -477,6 +1398,13 @@ class _Handler(BaseHTTPRequestHandler):
                 export_mod.ignition_setup_py(cfg, sim_host).encode("utf-8"),
                 "text/x-python",
                 "ignition_setup.py",
+            )
+        if name == "tag-groups.zip":
+            return self._send(
+                200,
+                export_mod.tag_groups_zip(cfg),
+                "application/zip",
+                "tag-groups.zip",
             )
         # bundle.zip
         return self._send(

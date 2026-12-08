@@ -42,6 +42,10 @@ class Simulator:
         self.config = cfg
         self.plan: list[DevicePlan] = []
         self.stats = StatsRegistry()
+        # Wall-clock start of the current stats window: set at start()
+        # and at every reset_stats(). The benchmark report measures its
+        # run duration from here.
+        self.stats_started_at: float | None = None
         self._banks: dict[str, RegisterBank] = {}
         self._servers: list[asyncio.AbstractServer] = []
         self._writers: set[asyncio.StreamWriter] = set()
@@ -52,12 +56,49 @@ class Simulator:
     def running(self) -> bool:
         return self._running
 
+    def reset_stats(self) -> None:
+        """Swap in a fresh stats registry and restart the stats clock.
+
+        Used at the start of a benchmark run so the report window
+        covers exactly the measured run, without restarting listeners.
+        The swap is a single attribute assignment (atomic under the
+        GIL); in-flight requests keep recording into the old registry
+        and are simply not counted in the new window.
+        """
+        self.stats = StatsRegistry()
+        self.stats_started_at = time.time()
+        for bank in self._banks.values():
+            bank.reset_read_marks()
+
+    def coverage(self) -> dict:
+        """Per-tag read coverage for the current stats window.
+
+        A tag counts as covered when every register it occupies has
+        been read at least once since the window started (start() or
+        the last reset_stats()). Banks that don't exist yet (simulator
+        not started) simply contribute zero covered tags.
+        """
+        total = sum(p.tag_count for p in self.plan)
+        read = 0
+        for p in self.plan:
+            bank = self._banks.get(p.name)
+            if bank is not None:
+                covered, _ = bank.coverage()
+                read += covered
+        return {
+            "tags_total": total,
+            "tags_read": read,
+            "tags_never_read": total - read,
+            "coverage_pct": round(read / total * 100, 2) if total else None,
+        }
+
     async def start(self) -> None:
         if self._running:
             return
         cfg = self.config
         self.plan = build_plan(cfg)
         self.stats = StatsRegistry()
+        self.stats_started_at = time.time()
         self._banks = {
             p.name: RegisterBank(p, rng_seed=1000 + p.index) for p in self.plan
         }
@@ -84,6 +125,7 @@ class Simulator:
         self._writers.clear()
         await self._close_servers()
         self._running = False
+        self.stats_started_at = None
 
     async def _close_servers(self) -> None:
         for server in self._servers:
@@ -118,11 +160,26 @@ class Simulator:
                 if length < 2 or length > 260:
                     break
                 pdu = await reader.readexactly(length - 1)
-                response = self._process(pdu, bank, dev_stats, client)
+                # Processing time: full request read -> response written.
+                started = time.perf_counter()
+                response, info = self._process(pdu, bank)
                 writer.write(
                     struct.pack(">HHHB", tid, 0, len(response) + 1, unit) + response
                 )
                 await writer.drain()
+                duration_ms = (time.perf_counter() - started) * 1000.0
+                # Record against the *current* registry: a reset_stats()
+                # mid-connection moves this connection's later requests
+                # into the new window.
+                self.stats.get(plan.name).record(
+                    info["fc"],
+                    info["fc"] in WRITE_FCS,
+                    client,
+                    error=info["error"],
+                    duration_ms=duration_ms,
+                    values_returned=info["values_returned"],
+                    values_written=info["values_written"],
+                )
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
@@ -132,33 +189,51 @@ class Simulator:
 
     # -- PDU processing --------------------------------------------------
 
-    def _process(self, pdu: bytes, bank: RegisterBank, dev_stats, client: str) -> bytes:
+    def _process(self, pdu: bytes, bank: RegisterBank) -> tuple[bytes, dict]:
+        """Dispatch one PDU; return (response PDU, stats info).
+
+        The info dict carries what the caller needs to record the
+        request once the response has been written: fc, error flag,
+        and how many values the request returned (reads) or accepted
+        (writes). Failed requests count 0 values.
+        """
         if not pdu:
-            return bytes([0x80, EX_ILLEGAL_VALUE])
+            return bytes([0x80, EX_ILLEGAL_VALUE]), {
+                "fc": 0,
+                "error": True,
+                "values_returned": 0,
+                "values_written": 0,
+            }
         fc = pdu[0]
         data = pdu[1:]
+        info = {"fc": fc, "error": False, "values_returned": 0, "values_written": 0}
         try:
-            response = self._dispatch(fc, data, bank)
-            error = False
+            response, returned, written = self._dispatch(fc, data, bank)
         except _ModbusError as exc:
-            response = bytes([fc | 0x80, exc.code])
-            error = True
-        dev_stats.record(fc, fc in WRITE_FCS, client, error=error)
-        return response
+            info["error"] = True
+            return bytes([fc | 0x80, exc.code]), info
+        info["values_returned"] = returned
+        info["values_written"] = written
+        return response, info
 
-    def _dispatch(self, fc: int, data: bytes, bank: RegisterBank) -> bytes:
+    def _dispatch(self, fc: int, data: bytes, bank: RegisterBank) -> tuple[bytes, int, int]:
+        """Return (response PDU, values_returned, values_written)."""
         if fc in _READ_BITS:
-            return self._read_bits(fc, data, bank)
+            response, count = self._read_bits(fc, data, bank)
+            return response, count, 0
         if fc in _READ_REGS:
-            return self._read_regs(fc, data, bank)
+            response, count = self._read_regs(fc, data, bank)
+            return response, count, 0
         if fc == 5:
-            return self._write_single_coil(data, bank)
+            return self._write_single_coil(data, bank), 0, 1
         if fc == 6:
-            return self._write_single_register(data, bank)
+            return self._write_single_register(data, bank), 0, 1
         if fc == 15:
-            return self._write_multiple_coils(data, bank)
+            response, count = self._write_multiple_coils(data, bank)
+            return response, 0, count
         if fc == 16:
-            return self._write_multiple_registers(data, bank)
+            response, count = self._write_multiple_registers(data, bank)
+            return response, 0, count
         raise _ModbusError(EX_ILLEGAL_FUNCTION)
 
     @staticmethod
@@ -170,7 +245,7 @@ class Simulator:
             raise _ModbusError(EX_ILLEGAL_VALUE)
         return address, count
 
-    def _read_bits(self, fc: int, data: bytes, bank: RegisterBank) -> bytes:
+    def _read_bits(self, fc: int, data: bytes, bank: RegisterBank) -> tuple[bytes, int]:
         address, count = self._addr_count(data, _MAX_BITS)
         try:
             bits = bank.read(_READ_BITS[fc], address, count)
@@ -180,15 +255,15 @@ class Simulator:
         for i, bit in enumerate(bits):
             if bit:
                 packed[i // 8] |= 1 << (i % 8)
-        return bytes([fc, len(packed)]) + bytes(packed)
+        return bytes([fc, len(packed)]) + bytes(packed), count
 
-    def _read_regs(self, fc: int, data: bytes, bank: RegisterBank) -> bytes:
+    def _read_regs(self, fc: int, data: bytes, bank: RegisterBank) -> tuple[bytes, int]:
         address, count = self._addr_count(data, _MAX_REGS)
         try:
             regs = bank.read(_READ_REGS[fc], address, count)
         except ValueError:
             raise _ModbusError(EX_ILLEGAL_ADDRESS) from None
-        return bytes([fc, 2 * count]) + struct.pack(f">{count}H", *regs)
+        return bytes([fc, 2 * count]) + struct.pack(f">{count}H", *regs), count
 
     def _write_single_coil(self, data: bytes, bank: RegisterBank) -> bytes:
         if len(data) < 4:
@@ -212,7 +287,7 @@ class Simulator:
             raise _ModbusError(EX_ILLEGAL_ADDRESS) from None
         return bytes([6]) + data[:4]
 
-    def _write_multiple_coils(self, data: bytes, bank: RegisterBank) -> bytes:
+    def _write_multiple_coils(self, data: bytes, bank: RegisterBank) -> tuple[bytes, int]:
         address, count = self._addr_count(data, 1968)
         if len(data) < 5:
             raise _ModbusError(EX_ILLEGAL_VALUE)
@@ -225,9 +300,9 @@ class Simulator:
             bank.write("coil", address, values)
         except ValueError:
             raise _ModbusError(EX_ILLEGAL_ADDRESS) from None
-        return bytes([15]) + struct.pack(">HH", address, count)
+        return bytes([15]) + struct.pack(">HH", address, count), count
 
-    def _write_multiple_registers(self, data: bytes, bank: RegisterBank) -> bytes:
+    def _write_multiple_registers(self, data: bytes, bank: RegisterBank) -> tuple[bytes, int]:
         address, count = self._addr_count(data, 123)
         if len(data) < 5:
             raise _ModbusError(EX_ILLEGAL_VALUE)
@@ -239,4 +314,4 @@ class Simulator:
             bank.write("holding", address, values)
         except ValueError:
             raise _ModbusError(EX_ILLEGAL_ADDRESS) from None
-        return bytes([16]) + struct.pack(">HH", address, count)
+        return bytes([16]) + struct.pack(">HH", address, count), count

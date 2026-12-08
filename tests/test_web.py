@@ -67,6 +67,7 @@ class WebApiTest(unittest.TestCase):
         self.assertIn(b"Stress", body)
         self.assertIn(b"/api/stats", body)  # JS polling wired
         self.assertIn(b"/api/export/bundle.zip", body)
+        self.assertIn(b"/api/export/tag-groups.zip", body)
 
     # 02 -----------------------------------------------------------------
     def test_02_get_config(self):
@@ -146,6 +147,16 @@ class WebApiTest(unittest.TestCase):
         status, headers, body = _request(self.base, "GET", "/api/export/bundle.zip")
         self.assertEqual(status, 200)
         self.assertIn("application/zip", headers.get("Content-Type"))
+        self.assertTrue(body.startswith(b"PK"))
+
+    # 08b ----------------------------------------------------------------
+    def test_08b_export_tag_groups_zip(self):
+        status, headers, body = _request(
+            self.base, "GET", "/api/export/tag-groups.zip"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("application/zip", headers.get("Content-Type"))
+        self.assertIn("tag-groups.zip", headers.get("Content-Disposition"))
         self.assertTrue(body.startswith(b"PK"))
 
     # 09 -----------------------------------------------------------------
