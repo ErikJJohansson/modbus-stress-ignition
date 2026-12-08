@@ -26,20 +26,26 @@ and watch in real time how hard Ignition is hitting them.
   - `devices.json` / CSV manifest for anything else that wants the list.
   - A single `bundle.zip` containing all of the above.
 
-## Quick start (planned)
+## Quick start
+
+No dependencies — Python 3.10+ standard library only.
 
 ```bash
-pip install -r requirements.txt
-python -m modbus_stress --web-port 8080
-# open http://localhost:8080, set devices + tags, Start
+python -m modbus_stress --web-port 8080 --devices 4 --tags 10000
+# open http://localhost:8080, adjust devices + tags, Start/Stop, download exports
 ```
+
+Ports 502–1023 need root/admin on most systems; either run elevated,
+pick `--base-port 1502`, or grant `cap_net_bind_service` (Linux).
 
 Then in Ignition, either run the generated setup script, or create the
 devices manually and import the tag JSON.
 
 ## Status
 
-Design / scaffold. See `PLAN.md` and `docs/API.md`.
+Working — core simulator, web UI, REST API, and Ignition exports are
+built and tested (46 tests). Not yet verified against a live Ignition
+gateway; see `PLAN.md` milestones and `docs/API.md`.
 
 ## License
 
