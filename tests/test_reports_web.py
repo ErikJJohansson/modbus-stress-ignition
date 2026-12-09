@@ -7,6 +7,7 @@ Reports section. Real HTTP server on an ephemeral port, temp reports
 dir, stdlib unittest + urllib only — same style as test_web.py.
 """
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -217,6 +218,119 @@ class StoredReportsApiTest(unittest.TestCase):
         self.assertIn(b"Benchmark reports", body)
         self.assertIn(b"/api/reports", body)
         self.assertIn(b"reportrows", body)
+
+    # 09 -----------------------------------------------------------------
+    def test_09_delete_report_pair(self):
+        report = _fabricated_report("delete-me", "2026-12-08T13:00:00+00:00")
+        rid = report_stem(report)
+        (self.reports_dir / f"{rid}.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+        (self.reports_dir / f"{rid}.md").write_text(
+            render_markdown(report), encoding="utf-8"
+        )
+        status, _, body = _request(self.base, "DELETE", f"/api/reports/{rid}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"deleted": rid})
+        # both halves are gone ...
+        self.assertFalse((self.reports_dir / f"{rid}.json").exists())
+        self.assertFalse((self.reports_dir / f"{rid}.md").exists())
+        # ... the listing no longer contains it ...
+        status, _, body = _request(self.base, "GET", "/api/reports")
+        ids = [r["id"] for r in json.loads(body)["reports"]]
+        self.assertNotIn(rid, ids)
+        # ... and the detail endpoints 404
+        status, _, _ = _request(self.base, "GET", f"/api/reports/{rid}")
+        self.assertEqual(status, 404)
+        status, _, _ = _request(self.base, "GET", f"/api/reports/{rid}.md")
+        self.assertEqual(status, 404)
+
+    # 10 -----------------------------------------------------------------
+    def test_10_delete_single_half_reports(self):
+        # json-only
+        report = _fabricated_report("json-only", "2026-12-08T13:05:00+00:00")
+        rid = report_stem(report)
+        (self.reports_dir / f"{rid}.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+        status, _, body = _request(self.base, "DELETE", f"/api/reports/{rid}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"deleted": rid})
+        self.assertFalse((self.reports_dir / f"{rid}.json").exists())
+        # md-only (never listed — listing globs *.json — but deletable)
+        md_id = "20261208T130600Z-md-only"
+        (self.reports_dir / f"{md_id}.md").write_text(
+            "# stray markdown\n", encoding="utf-8"
+        )
+        status, _, body = _request(self.base, "DELETE", f"/api/reports/{md_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"deleted": md_id})
+        self.assertFalse((self.reports_dir / f"{md_id}.md").exists())
+
+    # 11 -----------------------------------------------------------------
+    def test_11_delete_unknown_id_404(self):
+        status, _, body = _request(
+            self.base, "DELETE", "/api/reports/no-such-report"
+        )
+        self.assertEqual(status, 404)
+        self.assertIn("error", json.loads(body))
+
+    # 12 -----------------------------------------------------------------
+    def test_12_delete_traversal_rejected_sentinel_survives(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        sentinel_json = Path(outside.name) / "secret.json"
+        sentinel_md = Path(outside.name) / "secret.md"
+        sentinel_json.write_text("{}", encoding="utf-8")
+        sentinel_md.write_text("# secret\n", encoding="utf-8")
+        rel = os.path.relpath(sentinel_json, self.reports_dir)  # ../<dir>/secret
+        self.assertTrue(rel.startswith(".."))
+        for path in (
+            f"/api/reports/{rel}",
+            "/api/reports/" + rel.replace("/", "%2f"),
+            "/api/reports/%2e%2e%2fsecret",
+            "/api/reports/..%2f..%2fetc%2fpasswd",
+            "/api/reports/..",
+            "/api/reports/..%5csecret",
+            "/api/reports/a/b",
+        ):
+            status, _, _ = _request(self.base, "DELETE", path)
+            self.assertIn(status, (400, 404), path)
+        self.assertTrue(sentinel_json.exists())
+        self.assertTrue(sentinel_md.exists())
+
+    # 13 -----------------------------------------------------------------
+    def test_13_delete_route_wrong_methods_405(self):
+        for method in ("PUT", "POST", "PATCH"):
+            status, _, _ = _request(
+                self.base, method, f"/api/reports/{self.id_a}", {}
+            )
+            self.assertEqual(status, 405, method)
+        # the fixture report survived the rejected writes
+        status, _, _ = _request(self.base, "GET", f"/api/reports/{self.id_a}")
+        self.assertEqual(status, 200)
+
+    # 14 -----------------------------------------------------------------
+    def test_14_dashboard_delete_button_wiring(self):
+        status, _, body = _request(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        # a Delete button is rendered per report row ...
+        self.assertIn("data-delete-report", page)
+        self.assertIn(">Delete</button>", page)
+        # ... wired to deleteReport, which confirms first, then issues
+        # the DELETE, then refreshes the list
+        start = page.index("async function deleteReport")
+        fn = page[start:page.index("\n}", start)]
+        self.assertIn("confirm('Delete report '", fn)
+        self.assertLess(
+            fn.index("confirm("),
+            fn.index("api('DELETE', '/api/reports/'"),
+        )
+        self.assertIn("encodeURIComponent(id)", fn)
+        self.assertIn("loadReports();", fn)
+        # deleting the report open in the detail view clears it
+        self.assertIn("openReportId === id", fn)
 
 
 if __name__ == "__main__":

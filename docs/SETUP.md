@@ -369,7 +369,9 @@ python3 -m modbus_stress.sweep --sim http://127.0.0.1:18080 \
 Run `--dry-plan` first: it prints the mode, the steps, the setup
 and per-step actions and the stop rule, and touches nothing. For
 prune it also says whether a restart command is configured (never
-the command itself).
+the command itself) and the prune-repair settings (settle +
+repair budget, §7.2). Knee refinement (§7.4) is on by default —
+pass `--no-refine` for a ladder-only sweep.
 
 Shared by both modes:
 
@@ -401,6 +403,8 @@ Shared by both modes:
   below, the second still runs, and the headline reports that the
   knee is below the smallest step. If every step passes, the
   headline says the knee was not reached — add bigger steps.
+  When the ladder leaves a pass/fail bracket, knee refinement
+  (§7.4) then bisects inside it automatically.
 - **Output:** `sweep-<timestamp>-<label>.json` + `.md` in `--out`
   (the Markdown leads with the headline, the mode line and the
   step table). Sweep files are a different shape from benchmark
@@ -521,7 +525,13 @@ isn't serving:
    set. When the prune disabled nothing there is nothing stale
    executing and no restart happens — so an ascending ladder
    restarts **at most once**, at its first step, and only when
-   starting from a larger standing configuration.
+   starting from a larger standing configuration. Before the
+   restart command runs, the step waits the **prune settle**
+   (`--prune-settle-seconds`, default 30 s) after the disable
+   import, so the config write has time to land before the
+   restart boundary (see below). After a restart, the step
+   re-verifies the enabled count via a fresh export before
+   measuring (post-restart verification + repair, below).
 5. **Stats reset, scan + settle + measure** — as in the shared
    list above; the reset happens *after* any restart.
 
@@ -537,6 +547,105 @@ named — a sweep never dies with a bare "Connection reset by
 peer" and no step rows. (The first prune smoke run did exactly
 that, after an otherwise perfect prune + restart; chunk N fixed
 it.)
+
+**A restart can also cost the sweep its session — re-auth.**
+The readiness poll is anonymous, so it can pass while the
+session behind the sweep's authenticated calls is already
+dead: observed live (2026-12-08, a prune sweep with knee
+refinement) — the step pruned, imported and verified cleanly,
+the restart fired, readiness passed, and the next authenticated
+call (`POST /data/api/v1/scan/config`) came back **HTTP 401**:
+the cookie + CSRF the sweep was holding did not survive the
+restart. Like the polling behaviour above, this is
+intermittent — the identical flow succeeded twice earlier the
+same day — so the sweep recovers instead of relying on luck.
+When a **re-auth command** and an **auth file** are configured,
+the sweep's gateway client handles any 401 centrally (every
+call, both modes): it runs the command once — your re-login,
+which must rewrite the auth file — reloads the credentials
+from the file, and retries the failed call once. A second 401
+fails the call as before; with no re-auth configured, a 401
+fails as before. A re-auth command that exits non-zero aborts
+the sweep naming the re-auth failure. Configuration:
+
+- `--gateway-reauth-cmd "<cmd>"` (CLI) / `GATEWAY_REAUTH_CMD`
+  (env — the dashboard uses this) / `gateway_reauth_cmd`
+  (dashboard start body).
+- `--gateway-auth-file <path>` (CLI) / `GATEWAY_AUTH_FILE`
+  (env) / `gateway_auth_file` (dashboard start body).
+- **Auth file contract:** exactly two lines — line 1 the
+  Cookie header value, line 2 the CSRF token. The sweep reads
+  it only after a 401, right after running the command.
+  Credentials are never logged or recorded; reports and the
+  dashboard snapshot carry only `gateway_reauth_configured`
+  (true/false).
+
+The Mini's arrangement is the worked example: the re-auth
+command is a small script on the Mini that re-runs the §0.3
+login helper (`mini_login.sh`, the form IdP flow) and then
+rewrites the auth file from the fresh cookie jar plus the
+`csrfToken` of a `GET /data/app/session` read. The simulator
+server is launched with `GATEWAY_REAUTH_CMD` and
+`GATEWAY_AUTH_FILE` in its environment, so dashboard-driven
+sweeps recover the same way CLI ones do.
+
+**Post-restart verification + repair.** The pre-restart verify (step 3)
+proves the config *store* held the prune's disables. The same
+live run showed why that is not enough: a later export found
+the restarted gateway's tree **fully enabled again** — the
+config the restarted gateway loaded did not reflect the
+just-verified disable import (intermittent, like the session
+loss). So a prune step that restarted now **re-exports the
+tree after readiness and verifies the enabled count equals
+the step plan** before the stats reset / scan / settle. A
+mismatch fails the step with `post-restart config mismatch:
+expected N enabled tags, found M — the prune's disable import
+did not survive the gateway restart`, and nothing is measured.
+The check runs only when a restart happened (a prune that
+disabled nothing has nothing to lose across a restart it
+didn't take). Relatedly, when a prune step fails from the
+import phase onward — after the simulator was reconfigured —
+the report's leave-state names both configurations (the sim's
+tag total and the step's expected enabled total) and warns
+that sim and gateway may be misaligned: that Dec 8 run left
+the gateway polling 250k tags against a 50k sim, error-
+storming until a human realigned them.
+
+The same failure was **reproduced a second time** later on
+Dec 8, on the hardened (re-auth armed) sweep — pre-restart
+verify clean, restart, re-auth working, post-restart export
+fully enabled again. The mechanism is still **unproven** (the
+working theory is a config write lost or overwritten across
+the restart boundary when the restart follows the import too
+closely), so instead of depending on the theory the step now
+heals itself:
+
+- **Prune settle** — after a disable import, the step waits
+  `--prune-settle-seconds` (default 30 s, range 0–600) before
+  the restart command runs, so the config write has time to
+  land. The wait applies to the initial restart and to every
+  repair restart below, and is logged; with 0 the restart
+  runs at once. No wait happens when nothing was disabled
+  (there is no restart then at all).
+- **Verify-and-repair loop** — when the post-restart check
+  still finds a mismatch, the step repairs in a bounded loop
+  (`--prune-repair-rounds`, default 2, range 0–5): too many
+  enabled tags means re-export, re-diff and re-disable the
+  stale ones; too few means re-import the step's plan
+  (re-enabling what the restart lost) — then settle, restart,
+  and re-verify. A repair round that changes nothing fails the
+  step at once instead of burning restarts; a budget spent
+  with the tree still mismatched fails the step with the same
+  mismatch message plus the repair history (rounds attempted,
+  enabled counts seen after each restart). With 0 rounds the
+  loop is exactly the verify-once behaviour above. A step
+  that measured after repairs carries `prune_repairs` (the
+  rounds used) on its row and a ‡ mark in the Markdown
+  report; the profile records `prune_settle_seconds` and
+  `prune_repair_rounds`. The dashboard start body takes both
+  fields (`prune_settle_seconds`, `prune_repair_rounds`); the
+  dashboard card itself has no fields for them and uses the
+  defaults unless an API caller overrides them.
 
 Prune steps have **no granularity restriction**: any step totals
 work, gateable or not.
@@ -571,13 +680,254 @@ live step table that fills in as steps complete. Things to know:
   blank to keep it" placeholder. The status snapshot reports
   `gateway_restart_cmd_configured` (true/false), never the
   command.
+- **Gateway re-auth** (§7.2) is env-driven on the dashboard:
+  launch the server with `GATEWAY_REAUTH_CMD` +
+  `GATEWAY_AUTH_FILE` set and prune sweeps recover from a
+  session lost to a restart on their own. The snapshot reports
+  `gateway_reauth_configured` (true/false — both halves of the
+  pair present, from the env or a start body), and the Prune
+  hint text under the restart-command field says which state
+  the server is in. There is no page field for the pair; the
+  start body fields `gateway_reauth_cmd` /
+  `gateway_auth_file` exist for API callers.
 - The status snapshot's config records the mode plus the mode's
   own fields: gate runs record `max_total` (the largest step)
   and `per_device_tags` (the whole-device granularity every step
   must be a multiple of — an un-gateable ladder is rejected with
   a 400 before anything starts); prune runs record `max_total`
-  with `per_device_tags: null`, and any step totals are accepted.
+  with `per_device_tags: null`, and any step totals are accepted,
+  plus the prune-repair knobs `prune_settle_seconds` and
+  `prune_repair_rounds` (§7.2).
+- The card also has the knee-refinement controls (§7.4): a
+  **Refine the knee** checkbox (checked by default) and a
+  tolerance input. In the live step table, refinement rows are
+  marked "(refine)" and the table is displayed sorted by tag
+  total, even though the report keeps steps in execution order.
 
+### 7.4 Knee refinement — bisect the bracket
+
+The ladder only *brackets* the knee: it tells you the gateway
+held at 50,000 tags and failed at 100,000, but the true knee is
+anywhere in that 50,000-tag gap. With refinement on (the
+default), the sweep keeps going after the ladder finishes and
+bisects inside the bracket until the knee is pinned down.
+
+**When it runs.** After the main ladder finishes — including
+its confirmation step — the sweep looks at the measured steps
+and finds the bracket: the highest passing step P and the lowest
+failing step F, with F > P. Two cases:
+
+- **Some step passed:** the bracket is (P, F) as above.
+- **Every step failed:** the bracket is (0, smallest step). Zero
+  tags trivially "passes", so P starts at 0 with no measurement
+  and refinement bisects downward from the smallest step.
+
+If every step passed, the knee was not reached and there is no
+bracket — no refinement runs.
+
+**The loop.** Each refinement step measures the midpoint of
+(P, F) through exactly the same per-step machinery as a ladder
+step (same mode runner, zero-error gate, trial guard, stop
+hook). A midpoint at or above the efficiency threshold becomes
+the new P; below it, the new F. The loop stops when
+F − P ≤ the tolerance, or when the refinement-step budget is
+spent, whichever comes first.
+
+**Mode rounding.** In **prune** mode the midpoint is the plain
+integer midpoint of (P, F); if it equals P or F the bracket
+cannot narrow and refinement stops. In **gate** mode a step
+must be a whole number of devices, so the midpoint is computed
+in *device counts* — the integer midpoint of (devices at P,
+devices at F) — and converted back to tags; if that device
+count equals either end's, the bracket is one device wide and
+refinement stops. (On the default ladder over 50 devices:
+10 devices pass, 20 fail → 15 devices = 75,000 tags, then 12 or
+17 devices, and so on.)
+
+**The knobs.**
+
+| Setting | CLI | Dashboard / API body | Default |
+|---|---|---|---|
+| on/off | `--refine` / `--no-refine` | `refine` | on |
+| tolerance (tags) | `--refine-tolerance` | `refine_tolerance_tags` | 5000 |
+| extra-step budget | `--refine-max-steps` | `refine_max_steps` | 4 |
+
+Tolerance 0 means "refine until the bracket is adjacent (or
+the budget runs out)". The budget is capped at 10. Invalid
+values (negative tolerance, budget outside 0–10) fail loudly at
+plan time on the CLI and with a 400 from the dashboard API —
+before anything starts. All three are recorded in the sweep's
+profile/config snapshot.
+
+**Recording.** Refinement step rows carry `refined: true`
+(ladder rows don't) and stay in the report's `steps` array in
+execution order — they ran last. The headline recomputes over
+*all* measured steps, and when refinement ran the statement
+names the final bracket, e.g. "max sustainable throughput is X
+values/s at P tags; knee refined to between P and F tags (W
+apart)". In the Markdown report, refined rows are marked with a
+† and explained in a footnote.
+
+**The Mini example.** The Dec 8, 2026 ladder on the Mini
+bracketed the knee at 50,000–100,000 tags (99.83% at 50k,
+85.63% at 100k) and stopped there. With refinement on, that same
+sweep would have continued: 75,000 tags next, then 62,500 or
+87,500 depending on the outcome, and so on — ending with a
+bracket at most 5,000 tags wide after at most 4 extra steps,
+instead of a 50,000-tag shrug.
+
+
+## 8. Fault injection (make a device misbehave)
+
+Everything so far polls *healthy* devices. Fault injection breaks
+them on purpose, so you can watch how the Ignition gateway and the
+Modbus driver degrade and recover: device diagnostics, tag quality,
+reconnect behaviour, error counters. Faults are runtime state —
+set them while a benchmark runs, clear them when you're done;
+they are never saved into the config. Full schema:
+docs/API.md §Fault injection.
+
+Two ways to drive it:
+
+- **Dashboard** — the **Fault injection** card. Pick the device
+  (or *All devices*), pick the fault type, set its parameters,
+  and flip the toggle switch on. Flip it off to clear. The switch
+  always shows the server's real state (it re-reads it every
+  refresh), and the card lists every active fault with its own
+  switch for clearing just that scope.
+- **API** — `POST /api/faults` with
+  `{"device": "Stress07", "fault": {…}}`; `"fault": null` clears.
+
+Three recipes (start a benchmark first, §6, so the run's report
+records the fault in its `faults` snapshot and scorecard):
+
+**Device reboot** — one device vanishes mid-run and comes back;
+watch the driver reconnect and the device's tags go bad, then good:
+
+```bash
+curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+  -d '{"device": "Stress07", "fault": {"type": "drop", "percent": 100}}'
+# …watch the gateway's device status for Stress07…
+curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+  -d '{"device": "Stress07", "fault": null}'
+```
+
+(For an unattended version use `blackout` with `duration_s`
+instead of `drop`: the device is dead for exactly that long, then
+recovers on its own.)
+
+**Slow device** — a few devices answer 300 ms late; watch poll
+efficiency sag and the gateway's StatusPing latency climb while
+the healthy devices keep up:
+
+```bash
+curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+  -d '{"device": "Stress03", "fault": {"type": "latency", "delay_ms": 300, "jitter_ms": 50}}'
+curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+  -d '{"device": "Stress04", "fault": {"type": "latency", "delay_ms": 300, "jitter_ms": 50}}'
+```
+
+**Exception storm** — one device answers every request with a
+Modbus exception; watch the gateway's error handling and whether
+the error load spills onto the healthy devices:
+
+```bash
+curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+  -d '{"device": "Stress05", "fault": {"type": "exception", "exception_code": 4, "percent": 100}}'
+```
+
+Clear every fault with one call per scope, or check what's live
+first: `GET /api/faults`. Per-device stats count the damage as
+`faults_injected` (`GET /api/stats`).
+
+## 9. Endurance soak (hold a load and watch for drift)
+
+The sweep (§7) varies the load to find the gateway's ceiling. A
+soak does the opposite: it holds **one fixed configuration** —
+the devices and tags already set up, at their normal tag-group
+rate — for a long time (hours, overnight) and watches for drift:
+throughput decay, error growth, gateway memory creep. It is a
+leak hunt and a stability check, not a capacity measurement.
+
+Because it only ever *reads* (simulator stats windows + gateway
+samples), a soak **changes nothing**: it does not reconfigure the
+simulator, create or prune tags, flip device enable flags, or
+restart anything. The configuration it soaks is whatever the
+simulator is currently configured with — set the bench up first
+(§3–§5), at the load you want to hold, then start the soak and
+leave everything alone.
+
+Two ways to run one:
+
+- **Dashboard** — the **Endurance soak** card: duration in
+  minutes, sample (window) length in seconds, a label, and
+  optionally the gateway URL (so StatusPing latency + process
+  samples ride along in the report). Start/Stop; the card shows
+  elapsed time, windows so far, the latest window's values/s and
+  efficiency, the drift estimate once ≥3 windows exist, and the
+  verdict when the run ends. No gateway login is needed — the
+  soak never writes to the gateway.
+- **CLI** — on the simulator host (or anywhere that can reach
+  it):
+
+```bash
+python -m modbus_stress.soak --duration 8h --sample 60 \
+    --label overnight --sim-url http://127.0.0.1:8080 \
+    --gateway-url http://127.0.0.1:8088 --out reports
+```
+
+`--duration` accepts `90s`, `30m`, `2h`, `1.5h` or plain seconds;
+`--dry-plan` prints the plan (window count + the configuration it
+will use, read from the simulator's status) without running.
+
+How it works: each window, the soak resets the simulator's stats,
+waits one sample interval, then records the window — values/s,
+poll efficiency, requests, errors, simulator latency p95 — plus a
+gateway sample (StatusPing latency; process CPU/RSS when the
+sampler can see the gateway process — on a container gateway like
+the Mini's, RSS is not visible from the host and reads null). If
+the **first** window shows zero requests, the soak aborts: the
+gateway is not polling this configuration, so there is nothing to
+hold (set up §3–§5 first). A later all-zero window is recorded as
+a *dead window*, not an abort — a mid-run outage is exactly the
+kind of thing a soak exists to catch.
+
+When the run ends (or is stopped — the report is still written,
+marked `stopped`), the soak saves
+`soak-<timestamp>-<label>.json` / `.md` into the reports
+directory, listed in the dashboard's Reports section alongside
+benchmark and sweep reports. The summary carries the drift
+analysis:
+
+- **Throughput drift** — least-squares slope of values/s against
+  time (as %/hour) and the first-third vs last-third mean change
+  across the run.
+- **Memory** — gateway RSS slope in MB/hour, when RSS samples
+  exist.
+- **Errors** — total errors, how many windows contained any, and
+  the dead-window count.
+
+The one-line **verdict** (strongest signal wins, numbers stated):
+
+- `Stable` — drift within ±5% across the run, no significant
+  memory growth, errors in at most a stray window.
+- `Degrading throughput` — throughput drift ≤ −5% across the run.
+- `Gateway memory growing — possible leak` — RSS slope > 50
+  MB/hour.
+- `Error-prone` — errors in more than 25% of windows, or any dead
+  window after the first.
+
+If the gateway's process memory was not visible (container
+gateways), the verdict says so explicitly — a "Stable" then means
+stable *throughput*, with memory growth unjudged.
+
+**Suggested Mini run:** after a prune sweep with knee refinement
+(§7.4) names the knee, set the bench to the refined *passing*
+step (the largest tag count that still held ≥95% efficiency),
+leave it polling, and soak it overnight — `--duration 8h
+--sample 60`. A gateway that holds its knee for eight hours with
+a flat RSS slope is a very different claim from one that merely
+touched it for 30 seconds.
 
 ## Cleanup
 

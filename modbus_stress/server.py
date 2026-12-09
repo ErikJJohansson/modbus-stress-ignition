@@ -9,10 +9,12 @@ counted in the stats registry. Function codes 1, 2, 3, 4 (reads) and
 from __future__ import annotations
 
 import asyncio
+import random
 import struct
 import time
 
 from .config import Config
+from .faults import FaultRegistry
 from .plan import DevicePlan, build_plan
 from .registers import RegisterBank
 from .stats import WRITE_FCS, StatsRegistry
@@ -42,6 +44,11 @@ class Simulator:
         self.config = cfg
         self.plan: list[DevicePlan] = []
         self.stats = StatsRegistry()
+        # Fault injection (faults.py): runtime state, deliberately NOT
+        # reset by start()/reset_stats() — a benchmark can reset its
+        # counters mid-fault and the fault keeps applying.
+        self.faults = FaultRegistry()
+        self._fault_rng = random.Random()
         # Wall-clock start of the current stats window: set at start()
         # and at every reset_stats(). The benchmark report measures its
         # run duration from here.
@@ -154,6 +161,10 @@ class Simulator:
         dev_stats.connection_opened(client)
         self._writers.add(writer)
         try:
+            # Blackout: new connections are dropped on the floor — the
+            # port stays bound (listener lives) but nothing is served.
+            if self.faults.blackout_active(plan.name):
+                return
             while True:
                 header = await reader.readexactly(7)
                 tid, _proto, length, unit = struct.unpack(">HHHB", header)
@@ -162,16 +173,15 @@ class Simulator:
                 pdu = await reader.readexactly(length - 1)
                 # Processing time: full request read -> response written.
                 started = time.perf_counter()
-                response, info = self._process(pdu, bank)
-                writer.write(
-                    struct.pack(">HHHB", tid, 0, len(response) + 1, unit) + response
+                info, keep_open = await self._respond(
+                    plan, bank, tid, unit, pdu, writer
                 )
-                await writer.drain()
                 duration_ms = (time.perf_counter() - started) * 1000.0
                 # Record against the *current* registry: a reset_stats()
                 # mid-connection moves this connection's later requests
                 # into the new window.
-                self.stats.get(plan.name).record(
+                current = self.stats.get(plan.name)
+                current.record(
                     info["fc"],
                     info["fc"] in WRITE_FCS,
                     client,
@@ -180,12 +190,118 @@ class Simulator:
                     values_returned=info["values_returned"],
                     values_written=info["values_written"],
                 )
+                if info.get("fault"):
+                    current.record_fault()
+                if not keep_open:
+                    break
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
             self._writers.discard(writer)
             dev_stats.connection_closed()
             writer.close()
+
+    # -- fault-aware response path --------------------------------------
+
+    async def _respond(
+        self,
+        plan: DevicePlan,
+        bank: RegisterBank,
+        tid: int,
+        unit: int,
+        pdu: bytes,
+        writer: asyncio.StreamWriter,
+    ) -> tuple[dict, bool]:
+        """Serve one request, applying the device's fault if it has one.
+
+        Returns (stats info, keep_open). With no fault set this is the
+        plain path — process, write, done — so the hot path pays one
+        ``any_active`` attribute check per request.
+        """
+        fault = self.faults.effective(plan.name) if self.faults.any_active else None
+        if fault is None:
+            response, info = self._process(pdu, bank)
+            await self._write_frame(writer, tid, unit, response)
+            return info, True
+
+        ftype = fault["type"]
+        fc = pdu[0] if pdu else 0
+        faulted = {"fc": fc, "error": True, "values_returned": 0,
+                   "values_written": 0, "fault": True}
+
+        if ftype == "blackout":
+            # Swallow the request whole: read, counted, never answered.
+            # (New connections are dropped in _handle.)
+            return faulted, True
+
+        if ftype == "latency":
+            delay_ms = fault["delay_ms"] + self._fault_rng.uniform(
+                -fault["jitter_ms"], fault["jitter_ms"]
+            )
+            if delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000.0)
+            response, info = self._process(pdu, bank)
+            info["fault"] = True
+            await self._write_frame(writer, tid, unit, response)
+            return info, True
+
+        # Remaining types are probabilistic: draw once per request.
+        if self._fault_rng.random() * 100.0 >= fault["percent"]:
+            response, info = self._process(pdu, bank)
+            await self._write_frame(writer, tid, unit, response)
+            return info, True
+
+        if ftype == "exception":
+            # Answered with an exception WITHOUT dispatching: a faulted
+            # write must not change the bank.
+            await self._write_frame(
+                writer, tid, unit, bytes([fc | 0x80, fault["exception_code"]])
+            )
+            return faulted, True
+        if ftype == "no_response":
+            return faulted, True
+        if ftype == "drop":
+            return faulted, False
+        # malformed: process normally, corrupt the frame on the wire.
+        response, info = self._process(pdu, bank)
+        info["error"] = True
+        info["values_returned"] = 0
+        info["fault"] = True
+        frame = struct.pack(">HHHB", tid, 0, len(response) + 1, unit) + response
+        variant = fault["variant"]
+        if variant == "bad_txid":
+            frame = struct.pack(
+                ">HHHB", (tid + 1) & 0xFFFF, 0, len(response) + 1, unit
+            ) + response
+        elif variant == "bad_length":
+            frame = struct.pack(
+                ">HHHB", tid, 0, len(response) + 1 + 5, unit
+            ) + response
+        elif variant == "garbage":
+            frame = self._garbage_frame(len(frame), tid)
+        elif variant == "truncated":
+            writer.write(frame[: max(1, len(frame) // 2)])
+            await writer.drain()
+            return info, False
+        writer.write(frame)
+        await writer.drain()
+        return info, True
+
+    @staticmethod
+    async def _write_frame(
+        writer: asyncio.StreamWriter, tid: int, unit: int, response: bytes
+    ) -> None:
+        writer.write(struct.pack(">HHHB", tid, 0, len(response) + 1, unit) + response)
+        await writer.drain()
+
+    def _garbage_frame(self, length: int, tid: int) -> bytes:
+        """Random bytes of a plausible length. The first byte is forced
+        away from the real transaction id's high byte, so a strict
+        client always rejects the frame instead of occasionally
+        accepting random bytes by chance."""
+        data = bytearray(self._fault_rng.getrandbits(8) for _ in range(max(length, 9)))
+        data[0] = (tid >> 8) ^ 0xFF
+        return bytes(data)
 
     # -- PDU processing --------------------------------------------------
 

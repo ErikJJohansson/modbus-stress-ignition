@@ -49,6 +49,7 @@ class DeviceStats:
         self.errors = 0
         self.values_returned = 0  # registers/bits delivered by reads
         self.values_written = 0  # registers/bits accepted by writes
+        self.faults_injected = 0  # requests a fault altered (faults.py)
         self.by_fc: dict[int, int] = {}
         self.active_connections = 0
         self.total_connections = 0
@@ -84,6 +85,17 @@ class DeviceStats:
             if duration_ms is not None:
                 self._latencies.append(float(duration_ms))
 
+    def record_fault(self):
+        """Count one request whose handling a fault injection altered.
+
+        Called in addition to (never instead of) the normal record()
+        for the same request. Lives in the stats registry, so a stats
+        reset zeroes it — active faults themselves live elsewhere
+        (FaultRegistry) and survive a reset.
+        """
+        with self._lock:
+            self.faults_injected += 1
+
     def reset(self):
         """Zero every counter, timestamp and latency sample.
 
@@ -98,6 +110,7 @@ class DeviceStats:
             self.errors = 0
             self.values_returned = 0
             self.values_written = 0
+            self.faults_injected = 0
             self.by_fc = {}
             self.active_connections = 0
             self.total_connections = 0
@@ -139,6 +152,7 @@ class DeviceStats:
                 "errors": self.errors,
                 "values_returned": self.values_returned,
                 "values_written": self.values_written,
+                "faults_injected": self.faults_injected,
                 "latency_ms": latency_summary(self._latencies),
                 "by_function_code": {str(k): v for k, v in sorted(self.by_fc.items())},
                 "active_connections": self.active_connections,
@@ -178,6 +192,7 @@ class StatsRegistry:
             "errors": sum(d["errors"] for d in devices),
             "values_returned": sum(d["values_returned"] for d in devices),
             "values_written": sum(d["values_written"] for d in devices),
+            "faults_injected": sum(d["faults_injected"] for d in devices),
             "latency_ms": latency_summary(all_latencies),
             "active_connections": sum(d["active_connections"] for d in devices),
             "total_connections": sum(d["total_connections"] for d in devices),

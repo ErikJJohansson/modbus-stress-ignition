@@ -86,6 +86,73 @@ transport problem named — never a bare fatal with no step rows
 (the Dec 8 prune smoke run died exactly that way, after an
 otherwise perfect prune + restart).
 
+Restart-proofing (chunk R): a prune-mode gateway restart can
+also cost the sweep its gateway SESSION — the cookie + CSRF the
+client holds may not survive the restart, so the first
+authenticated call after readiness (observed live Dec 8: the
+scan trigger) comes back HTTP 401. When a re-auth command and
+auth file are configured (--gateway-reauth-cmd /
+GATEWAY_REAUTH_CMD + --gateway-auth-file / GATEWAY_AUTH_FILE),
+the gateway client recovers centrally: on any 401 it runs the
+command once (the operator's re-login, which rewrites the auth
+file), reloads the credentials from the file — exactly two
+lines, the Cookie header value then the CSRF token — and
+retries the failed call once; a second 401 fails as before, and
+with no re-auth configured a 401 fails as before. The same live
+run showed a second intermittent behaviour: the restarted
+gateway's tree was FULLY ENABLED again, though the pre-restart
+export had verified the prune's disables — so a prune step that
+restarted now RE-EXPORTS the tree after readiness and verifies
+the enabled count equals the step plan before anything is
+measured; a mismatch fails the step loudly. And when a prune
+step fails after the simulator was reconfigured, the report's
+leave-state names both configurations (sim tags vs the step's
+expected enabled tags) and warns that sim and gateway may be
+misaligned — that Dec 8 run left the gateway polling 250k tags
+against a 50k sim until a human realigned them.
+
+Knee refinement (chunk P): the ladder only BRACKETS the knee —
+the highest passing step and the lowest failing step can be a
+whole ladder-rung apart (the Dec 8 Mini ladder: 50k passed,
+100k failed). After the ladder finishes its stop-rule course,
+when such a bracket exists the sweep bisects inside it:
+measure the midpoint; a pass raises the bracket's floor, a
+fail lowers its ceiling; repeat until the bracket is within
+``refine_tolerance_tags`` (default 5,000) or the refinement
+budget (``refine_max_steps``, default 4) is spent. When even
+the smallest ladder step failed, the bracket is (0, smallest
+step) and the bisection walks downward the same way. No
+bracket (every step passed) means no refinement. Refinement
+steps are ordinary steps through the mode's own step runner —
+same trial guard, zero-error gate, progress/stop hooks — and
+their rows carry ``refined: true``. Prune mode bisects at the
+integer tag midpoint; gate mode bisects in whole devices (the
+midpoint device count), so a refinement step is always a
+gateable total. The headline recomputes over ALL measured
+steps and, when refinement ran, its statement names the
+refined bracket.
+
+Prune repair (chunk S): the post-restart verification (chunk
+R) proved the restarted gateway's tree can come back wrong —
+the prune's disables lost across the restart — and the
+mechanism is still unproven (the working theory is a config
+write lost or overwritten across the restart boundary when
+the restart follows the import too closely). Rather than
+depend on that theory, a prune step now heals itself: it
+waits ``prune_settle_seconds`` (default 30 s) after any
+disable import before restarting, so the config write has
+time to land; and when the post-restart check still finds a
+mismatch, it REPAIRS in a bounded loop
+(``prune_repair_rounds``, default 2): too many enabled tags
+means re-export, re-diff and re-disable the stale ones;
+too few means re-import the step's plan — then settle,
+restart, and re-verify. A repair round that changes nothing
+fails the step at once instead of burning restarts; the
+budget exhausted with a mismatch still fails the step, but
+with the repair history (rounds attempted, counts seen)
+named. Measured step rows carry ``prune_repairs`` when a
+repair round was needed.
+
 Safety rails:
 - Gateway writes need the session cookie + CSRF token, taken from
   the environment only (GATEWAY_COOKIE / GATEWAY_CSRF_TOKEN — the
@@ -96,6 +163,13 @@ Safety rails:
   (--gateway-restart-cmd / GATEWAY_RESTART_CMD, prune mode only),
   never derived from gateway or simulator data; it runs on the
   sweep host with shell=True, only when a prune step disabled tags.
+- The re-auth command is likewise operator-supplied configuration
+  (--gateway-reauth-cmd / GATEWAY_REAUTH_CMD, both modes), run on
+  the sweep host with shell=True, only in response to an HTTP 401.
+  The credentials it produces are read back from the auth file
+  (--gateway-auth-file / GATEWAY_AUTH_FILE) — never logged, never
+  echoed, never recorded in any report; only the
+  ``gateway_reauth_configured`` bool is.
 - The sweep only ever touches Stress* device resources and the
   [default]StressSim tag tree. Device names/ports come from the
   simulator's own plan, never from CLI input.
@@ -174,6 +248,26 @@ TRANSPORT_RETRY_DELAY_S = 1.0
 # Settle error gate: any Modbus exception response during settle
 # fails the step; the share form of the same rule, for the record.
 ERROR_SHARE_LIMIT_PCT = 0.1
+# Knee refinement (chunk P): after the ladder, bisect the
+# pass/fail bracket until it is at most this many tags wide...
+REFINE_DEFAULT_TOLERANCE_TAGS = 5000
+# ...or this many refinement steps have run, whichever comes
+# first. The hard cap on the budget (validation range 0..10).
+REFINE_DEFAULT_MAX_STEPS = 4
+# Prune repair (chunk S): after a disable import, wait this
+# long before the gateway restart so the config write has time
+# to land (default 30 s; validation range 0..600)...
+PRUNE_SETTLE_DEFAULT_S = 30
+PRUNE_SETTLE_MAX_S = 600
+# ...and when the post-restart check still finds a mismatch,
+# repair in a bounded loop — re-disable stale tags (too many
+# enabled) or re-import the step's plan (too few) — then
+# settle, restart, re-verify (default 2 rounds; validation
+# range 0..5, where 0 is exactly the chunk R verify-once
+# behaviour).
+PRUNE_REPAIR_DEFAULT_ROUNDS = 2
+PRUNE_REPAIR_MAX_ROUNDS = 5
+REFINE_MAX_STEPS_LIMIT = 10
 # How far past the needed device count to look for a clone template
 # or extra devices from a previous, larger configuration.
 _PROBE_EXTRA = 500
@@ -205,6 +299,72 @@ def validate_mode(mode) -> str:
             f"checks; prune = official true-N-tag numbers)"
         )
     return normalized
+
+
+def validate_refine_settings(tolerance_tags, max_steps) -> None:
+    """Validate the knee-refinement knobs (chunk P), raising
+    ValueError with a human-readable reason. Called at plan time
+    by the CLI (including --dry-plan), the dashboard validator
+    and the runner itself, so bad values fail loudly before
+    anything is touched. ``tolerance_tags`` is the bracket width
+    (in tags) at which bisection stops — 0 means refine until
+    the bracket is adjacent or the budget is spent.
+    ``max_steps`` is the refinement budget, 0..10 (0 disables
+    refinement as surely as the off switch)."""
+    if isinstance(tolerance_tags, bool) or not isinstance(tolerance_tags, int):
+        raise ValueError(
+            f"refine_tolerance_tags must be an integer "
+            f"(got {tolerance_tags!r})"
+        )
+    if tolerance_tags < 0:
+        raise ValueError(
+            f"refine_tolerance_tags must be >= 0 "
+            f"(got {tolerance_tags})"
+        )
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int):
+        raise ValueError(
+            f"refine_max_steps must be an integer (got {max_steps!r})"
+        )
+    if not 0 <= max_steps <= REFINE_MAX_STEPS_LIMIT:
+        raise ValueError(
+            f"refine_max_steps must be between 0 and "
+            f"{REFINE_MAX_STEPS_LIMIT} (got {max_steps})"
+        )
+
+
+def validate_prune_repair_settings(settle_seconds,
+                                   repair_rounds) -> None:
+    """Validate the prune-repair knobs (chunk S), raising
+    ValueError with a human-readable reason. Called at plan time
+    by the CLI (including --dry-plan), the dashboard validator
+    and the runner itself, so bad values fail loudly before
+    anything is touched. ``settle_seconds`` is the wait after a
+    disable import before the gateway restart (0 = restart at
+    once). ``repair_rounds`` is the post-restart repair budget,
+    0..5 (0 = verify once and fail on mismatch — exactly the
+    chunk R behaviour)."""
+    if isinstance(settle_seconds, bool) or not isinstance(
+            settle_seconds, (int, float)):
+        raise ValueError(
+            f"prune_settle_seconds must be a number "
+            f"(got {settle_seconds!r})"
+        )
+    if not 0 <= settle_seconds <= PRUNE_SETTLE_MAX_S:
+        raise ValueError(
+            f"prune_settle_seconds must be between 0 and "
+            f"{PRUNE_SETTLE_MAX_S} (got {settle_seconds})"
+        )
+    if isinstance(repair_rounds, bool) or not isinstance(
+            repair_rounds, int):
+        raise ValueError(
+            f"prune_repair_rounds must be an integer "
+            f"(got {repair_rounds!r})"
+        )
+    if not 0 <= repair_rounds <= PRUNE_REPAIR_MAX_ROUNDS:
+        raise ValueError(
+            f"prune_repair_rounds must be between 0 and "
+            f"{PRUNE_REPAIR_MAX_ROUNDS} (got {repair_rounds})"
+        )
 
 
 def _run_restart_command(command: str) -> int:
@@ -362,6 +522,125 @@ class HttpClient:
             except (ValueError, UnicodeDecodeError):
                 parsed = None
         return status, parsed
+
+    def get(self, path, params=None):
+        return self.request("GET", path, params=params)
+
+    def post(self, path, body=None, params=None):
+        return self.request("POST", path, body=body, params=params)
+
+    def put(self, path, body=None, params=None):
+        return self.request("PUT", path, body=body, params=params)
+
+
+# ---------------------------------------------------------------------------
+# Gateway re-authentication (chunk R): recover a session the
+# gateway forgot across a restart
+# ---------------------------------------------------------------------------
+
+
+class ReauthError(SweepError):
+    """Gateway re-authentication failed unrecoverably: the re-auth
+    command could not be run, exited non-zero, or the auth file
+    it was supposed to rewrite could not be read / did not hold
+    the two credential lines. A SweepError (the run aborts with
+    this reason), deliberately NOT part of the retryable
+    transport family: re-running a failed login in a retry loop
+    helps nobody. Credential values are never in the message."""
+
+
+def _load_gateway_auth_file(path: str) -> tuple[str, str]:
+    """Read the re-auth credentials file: exactly two lines —
+    line 1 the Cookie header value, line 2 the CSRF token — and
+    return them as (cookie, csrf). The file is written by the
+    operator's re-auth command (its re-login helper) after a 401.
+    Raises ReauthError when the file cannot be read or does not
+    hold two non-empty lines; the contents are never echoed."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ReauthError(
+            f"gateway re-auth: cannot read the auth file {path!r} "
+            f"the re-auth command was supposed to rewrite: {exc}"
+        ) from exc
+    lines = text.splitlines()
+    cookie = lines[0].strip() if len(lines) >= 1 else ""
+    csrf = lines[1].strip() if len(lines) >= 2 else ""
+    if not cookie or not csrf:
+        raise ReauthError(
+            f"gateway re-auth: the auth file {path!r} must contain "
+            f"exactly two lines (line 1: the Cookie header value, "
+            f"line 2: the CSRF token); it does not — the re-auth "
+            f"command's login may have failed"
+        )
+    return cookie, csrf
+
+
+class ReauthClient:
+    """The sweep's gateway client with 401 recovery (chunk R):
+    wraps the real client and, when any call comes back HTTP
+    401 — the signature of a gateway session that did not
+    survive a restart — re-authenticates ONCE and retries the
+    failed call ONCE with the fresh credentials.
+
+    Re-authentication = run the operator's re-auth command (the
+    re-login; it rewrites the auth file), then reload the
+    credentials from the auth file into the wrapped client's
+    headers. A second 401 is returned as-is, so the call fails
+    exactly as it would without re-auth. A re-auth that itself
+    fails (command un-runnable / non-zero exit / auth file
+    unreadable or malformed) raises ReauthError — unrecoverable,
+    never retried in a loop. Every gateway call the runner makes
+    goes through this wrapper, so the recovery is central: no
+    call site knows or cares that it happened. Credential values
+    are never logged."""
+
+    def __init__(self, inner, reauth_cmd: str, auth_file: str,
+                 reauth_runner=None, log=print):
+        self._inner = inner
+        self._reauth_cmd = reauth_cmd
+        self._auth_file = auth_file
+        self._reauth_runner = reauth_runner or _run_restart_command
+        self._log = log
+
+    def request(self, method: str, path: str, body=None, params=None):
+        status, data = self._inner.request(
+            method, path, body=body, params=params)
+        if status != 401:
+            return status, data
+        self._reauthenticate()
+        # Exactly one retry, with the reloaded credentials. Its
+        # result stands — a second 401 is returned to the caller,
+        # which fails the call as it always has.
+        return self._inner.request(method, path, body=body, params=params)
+
+    def _reauthenticate(self) -> None:
+        try:
+            exit_code = self._reauth_runner(self._reauth_cmd)
+        except Exception as exc:
+            raise ReauthError(
+                f"gateway re-auth command could not be run "
+                f"({self._reauth_cmd!r}): {exc}"
+            ) from exc
+        if exit_code != 0:
+            raise ReauthError(
+                f"gateway re-auth command failed with exit code "
+                f"{exit_code} ({self._reauth_cmd!r}); the gateway "
+                f"session could not be renewed — a gateway restart "
+                f"can invalidate the session (cookie + CSRF), and "
+                f"without a working re-auth the sweep cannot "
+                f"continue"
+            )
+        cookie, csrf = _load_gateway_auth_file(self._auth_file)
+        headers = getattr(self._inner, "headers", None)
+        if isinstance(headers, dict):
+            headers["Cookie"] = cookie
+            headers["X-CSRF-Token"] = csrf
+        self._log(
+            "gateway re-auth: the gateway answered HTTP 401 (the "
+            "session did not survive, e.g. across a restart); "
+            "re-authenticated and retrying the failed call once"
+        )
 
     def get(self, path, params=None):
         return self.request("GET", path, params=params)
@@ -655,6 +934,54 @@ class SweepRunner:
       240 s window instead. Any transport-family exception that
       still escapes a step's execution is converted by ``run``
       into a recorded failed step — never a bare fatal.
+
+    Restart-proofing (chunk R):
+
+    - ``gateway_reauth_cmd`` / ``gateway_auth_file``: when BOTH
+      are set (explicitly, or via the GATEWAY_REAUTH_CMD /
+      GATEWAY_AUTH_FILE environment entries), the gateway client
+      is wrapped in :class:`ReauthClient` at construction, so
+      every gateway call recovers from an HTTP 401 — the session
+      a gateway restart forgot — with one re-auth + one retry.
+      ``reauth_runner`` is the injectable command runner (same
+      shape as ``restart_runner``). With only one of the pair
+      set, a warning is logged and 401s fail as before. Applies
+      to both modes (gate mode's one-time setup calls included).
+    - A prune step that restarted the gateway re-verifies the
+      enabled tag count via a fresh export BEFORE measuring
+      (the restarted gateway may not reflect a just-verified
+      disable import — observed live), and a prune step that
+      fails after the simulator was reconfigured leaves a
+      leave-state naming both configurations (see
+      ``_misalign_context``).
+
+    Knee refinement (chunk P):
+
+    - ``refine`` (default True), ``refine_tolerance_tags``
+      (default 5000) and ``refine_max_steps`` (default 4): after
+      the ladder finishes, bisect the pass/fail bracket it left
+      (see the module docstring) until the bracket is within
+      the tolerance or the budget is spent. Validated at
+      construction by :func:`validate_refine_settings`, so bad
+      values raise before anything runs. Refinement steps go
+      through the same :meth:`_run_step` path as ladder steps
+      and their rows carry ``refined: true``.
+
+    Prune repair (chunk S):
+
+    - ``prune_settle_seconds`` (default 30) and
+      ``prune_repair_rounds`` (default 2): after a disable
+      import the step waits the settle before restarting the
+      gateway, so the config write has time to land; when the
+      post-restart check still finds a mismatch, the step
+      repairs in a bounded loop (re-disable stale tags, or
+      re-import the plan) and re-verifies after each restart.
+      Validated at construction by
+      :func:`validate_prune_repair_settings`. Measured step rows
+      carry ``prune_repairs`` when a repair round was needed;
+      ``_prune_repairs_attempted`` tracks the rounds used by
+      the step in flight (reset per prune step) for the row and
+      the misalignment note.
     """
 
     def __init__(self, sim, gateway, *, sim_url: str, gateway_url: str,
@@ -671,10 +998,18 @@ class SweepRunner:
                  stop_event=None, progress=None,
                  gateway_restart_cmd: str | None = None,
                  restart_runner=None,
+                 gateway_reauth_cmd: str | None = None,
+                 gateway_auth_file: str | None = None,
+                 reauth_runner=None,
                  restart_ready_timeout: float = RESTART_READY_TIMEOUT_S,
                  restart_poll_interval: float = RESTART_POLL_INTERVAL_S,
                  transport_retry_attempts: int = TRANSPORT_RETRY_ATTEMPTS,
-                 transport_retry_delay: float = TRANSPORT_RETRY_DELAY_S):
+                 transport_retry_delay: float = TRANSPORT_RETRY_DELAY_S,
+                 refine: bool = True,
+                 refine_tolerance_tags: int = REFINE_DEFAULT_TOLERANCE_TAGS,
+                 refine_max_steps: int = REFINE_DEFAULT_MAX_STEPS,
+                 prune_settle_seconds: float = PRUNE_SETTLE_DEFAULT_S,
+                 prune_repair_rounds: int = PRUNE_REPAIR_DEFAULT_ROUNDS):
         self.sim = sim
         self.gateway = gateway
         self.sim_url = sim_url
@@ -706,10 +1041,69 @@ class SweepRunner:
             gateway_restart_cmd or self.env.get("GATEWAY_RESTART_CMD") or None
         )
         self.restart_runner = restart_runner or _run_restart_command
+        # Gateway re-auth (chunk R): an explicit command/file
+        # wins; the environment is the default (the dashboard
+        # relies on this, like the restart command). BOTH halves
+        # are required for recovery — the command performs the
+        # re-login, the file is where it leaves the fresh
+        # credentials. When both are set, the gateway client is
+        # wrapped so every call recovers from a 401 centrally.
+        self.gateway_reauth_cmd = (
+            gateway_reauth_cmd or self.env.get("GATEWAY_REAUTH_CMD") or None
+        )
+        self.gateway_auth_file = (
+            gateway_auth_file or self.env.get("GATEWAY_AUTH_FILE") or None
+        )
+        self.reauth_runner = reauth_runner or _run_restart_command
+        self.gateway_reauth_configured = bool(
+            self.gateway_reauth_cmd and self.gateway_auth_file
+        )
+        if self.gateway_reauth_configured:
+            self.gateway = ReauthClient(
+                self.gateway,
+                self.gateway_reauth_cmd,
+                self.gateway_auth_file,
+                reauth_runner=self.reauth_runner,
+                log=self.log,
+            )
+        elif bool(self.gateway_reauth_cmd) != bool(self.gateway_auth_file):
+            self.log(
+                "gateway re-auth: only one of the re-auth command "
+                "and the auth file is configured — BOTH are needed "
+                "(--gateway-reauth-cmd / GATEWAY_REAUTH_CMD and "
+                "--gateway-auth-file / GATEWAY_AUTH_FILE); without "
+                "both, an HTTP 401 from the gateway (e.g. a session "
+                "lost to a restart) fails the call as-is"
+            )
+        # Prune-mode misalignment context (chunk R): set by a
+        # prune step once its simulator reconfigure has landed —
+        # (sim tag total, expected enabled tag total) — and read
+        # by the failure paths, so a step that fails from the
+        # import phase onward leaves a leave-state naming both
+        # configurations. None whenever the sim was NOT
+        # reconfigured for the step in flight.
+        self._misalign_context: tuple[int, int] | None = None
         self.restart_ready_timeout = float(restart_ready_timeout)
         self.restart_poll_interval = float(restart_poll_interval)
         self.transport_retry_attempts = int(transport_retry_attempts)
         self.transport_retry_delay = float(transport_retry_delay)
+        # Knee refinement (chunk P): validated at construction so
+        # bad knobs raise before anything runs.
+        validate_refine_settings(refine_tolerance_tags, refine_max_steps)
+        self.refine = bool(refine)
+        self.refine_tolerance_tags = int(refine_tolerance_tags)
+        self.refine_max_steps = int(refine_max_steps)
+        # Prune repair (chunk S): same treatment — bad knobs raise
+        # before anything runs.
+        validate_prune_repair_settings(prune_settle_seconds,
+                                       prune_repair_rounds)
+        self.prune_settle_seconds = float(prune_settle_seconds)
+        self.prune_repair_rounds = int(prune_repair_rounds)
+        # Repair rounds used by the prune step in flight (chunk
+        # S): reset at each prune step's start, set by the
+        # post-restart verify/repair loop, read by the step row
+        # and the misalignment note.
+        self._prune_repairs_attempted = 0
         # Device-gating state (gate mode), established by run()
         # before the first step: the maximum configuration
         # (largest step), the per-device tag count (the step
@@ -850,6 +1244,9 @@ class SweepRunner:
                 "steps_planned": list(steps),
                 "max_total_tags": max_total,
                 "per_device_tags": per_device,
+                "refine": self.refine,
+                "refine_tolerance_tags": self.refine_tolerance_tags,
+                "refine_max_steps": self.refine_max_steps,
             },
             "sim_url": self.sim_url,
             "gateway_url": self.gateway_url,
@@ -858,6 +1255,19 @@ class SweepRunner:
             "aborted": None,
             "leave_state": None,
             "state": "running",
+            # Knee refinement (chunk P): filled in by
+            # _run_refinement when the ladder leaves a bracket;
+            # "bracket" is the final (passing, failing) pair as a
+            # dict, updated after every measured refinement step
+            # so it always reflects all measured steps.
+            "refinement": {
+                "enabled": self.refine,
+                "tolerance_tags": self.refine_tolerance_tags,
+                "max_steps": self.refine_max_steps,
+                "ran": False,
+                "steps": [],
+                "bracket": None,
+            },
         }
         if self.mode == "prune":
             # Whether a restart command is available to prune
@@ -866,6 +1276,20 @@ class SweepRunner:
             sweep["profile"]["gateway_restart_cmd_configured"] = bool(
                 self.gateway_restart_cmd
             )
+            # Prune repair knobs (chunk S): the settle wait before
+            # a restart and the post-restart repair budget.
+            sweep["profile"]["prune_settle_seconds"] = (
+                self.prune_settle_seconds
+            )
+            sweep["profile"]["prune_repair_rounds"] = (
+                self.prune_repair_rounds
+            )
+        # Whether gateway re-auth is available when a restart
+        # costs the sweep its session (chunk R, both modes — the
+        # command and the auth-file path are never recorded).
+        sweep["profile"]["gateway_reauth_configured"] = (
+            self.gateway_reauth_configured
+        )
         started_config = {
             "mode": self.mode,
             "devices": self.devices,
@@ -876,11 +1300,23 @@ class SweepRunner:
             "label": self.label,
             "max_total": max_total,
             "per_device_tags": per_device,
+            "refine": self.refine,
+            "refine_tolerance_tags": self.refine_tolerance_tags,
+            "refine_max_steps": self.refine_max_steps,
         }
         if self.mode == "prune":
             started_config["gateway_restart_cmd_configured"] = bool(
                 self.gateway_restart_cmd
             )
+            started_config["prune_settle_seconds"] = (
+                self.prune_settle_seconds
+            )
+            started_config["prune_repair_rounds"] = (
+                self.prune_repair_rounds
+            )
+        started_config["gateway_reauth_configured"] = (
+            self.gateway_reauth_configured
+        )
         self._emit_progress({
             "event": "started",
             "state": "running",
@@ -914,6 +1350,15 @@ class SweepRunner:
             ok = False
             state = terminal
         else:
+          # ladder_finished: the ladder ran its stop-rule course
+          # (the confirmation step included) or ran out of steps
+          # without a failure/stop/abort — only then may knee
+          # refinement (chunk P) follow. ladder_ran_all: every
+          # planned step executed, so the full-run leave-state
+          # wording applies (and must be refreshed if refinement
+          # executes further steps).
+          ladder_finished = False
+          ladder_ran_all = False
           for index, tags in enumerate(steps):
               if self._stop_requested():
                   state = "stopped"
@@ -939,91 +1384,45 @@ class SweepRunner:
                           "sim + gateway untouched."
                       )
                   break
-              self._emit_progress({
-                  "event": "step_started",
-                  "index": index,
-                  "total_steps": len(steps),
-                  "total_tags": tags,
-              })
-              try:
-                  row = self._run_step(tags)
-              except _SweepStopped:
+              outcome, row = self._execute_step(
+                  sweep, index, len(steps), tags
+              )
+              if outcome == "stopped":
                   state = "stopped"
                   ok = False
-                  sweep["leave_state"] = (
-                      f"the sweep was stopped during setup of the "
-                      f"{tags}-tag step, before it was measured; "
-                      f"simulator + gateway left as that step's "
-                      f"partial setup left them."
-                  )
                   break
-              except StepFailed as exc:
-                  self._record_failed_step(
-                      sweep, index, len(steps), tags, str(exc)
-                  )
+              if outcome in ("failed", "aborted"):
                   ok = False
                   break
-              except RETRYABLE_TRANSPORT as exc:
-                  # Chunk N: a transient transport failure anywhere
-                  # inside a step's execution — the calls the
-                  # bounded retries don't cover (exports, device
-                  # writes, sim calls), or one that outlasted them —
-                  # is recorded as THIS step's failure, with the
-                  # transport problem named. It must never escape
-                  # as a bare fatal: the Dec 8 prune smoke run died
-                  # exactly that way (a raw ConnectionResetError,
-                  # no step rows, sweep state just "failed").
-                  self._record_failed_step(
-                      sweep, index, len(steps), tags,
-                      f"gateway {_transport_label(exc)} during the "
-                      f"{tags}-tag step's execution — a transient "
-                      f"transport failure; the step is recorded as "
-                      f"failed rather than aborting the sweep with "
-                      f"a raw transport error",
-                  )
-                  ok = False
-                  break
-              except SweepError as exc:
-                  self.log(f"sweep aborted at step {tags} tags: {exc}")
-                  sweep["aborted"] = {"at_total_tags": tags, "reason": str(exc)}
-                  sweep["leave_state"] = (
-                      f"simulator + gateway left as they were before the "
-                      f"{tags}-tag step (the sweep aborted before "
-                      f"completing it)."
-                  )
-                  ok = False
-                  break
-              sweep["steps"].append(row)
-              self._emit_progress({
-                  "event": "step_completed",
-                  "index": index,
-                  "total_steps": len(steps),
-                  "step": row,
-              })
+              # measured: the stop-rule bookkeeping
               eff = row["poll_efficiency_pct"]
-              self.log(
-                  f"step {tags} tags: {row['values_read_per_sec']} values/s, "
-                  f"efficiency {eff}% (threshold {self.threshold}%)"
-              )
               if eff < self.threshold:
                   if confirm_next:
+                      ladder_finished = True
                       break  # this WAS the confirming step
                   confirm_next = True  # run exactly one more, then stop
               elif confirm_next:
+                  ladder_finished = True
                   break  # confirming step done (it passed — knee is soft)
           else:
-              if self.mode == "gate":
-                  sweep["leave_state"] = (
-                      f"simulator + gateway left at the last executed step "
-                      f"({steps[-1]} tags) — still configured and polling. "
-                      f"The simulator stays at the max configuration "
-                      f"({max_total} tags); the gateway is left gated to "
-                      f"the last step's devices."
-                  )
-              else:
-                  sweep["leave_state"] = (
-                      f"simulator + gateway left at the last executed step "
-                      f"({steps[-1]} tags) — still configured and polling."
+              ladder_finished = True
+              ladder_ran_all = True
+              sweep["leave_state"] = self._full_run_leave_state(steps[-1])
+          if ladder_finished:
+              # Knee refinement (chunk P): bisect the bracket the
+              # ladder left, through the same step machinery.
+              ref_outcome, ref_executed = self._run_refinement(sweep)
+              if ref_outcome == "stopped":
+                  state = "stopped"
+                  ok = False
+              elif ref_outcome in ("failed", "aborted"):
+                  ok = False
+              elif ref_executed and ladder_ran_all:
+                  # The full-run leave-state named the ladder's
+                  # last step; refinement executed further steps,
+                  # so refresh it to the actual final step.
+                  sweep["leave_state"] = self._full_run_leave_state(
+                      sweep["steps"][-1]["total_tags"]
                   )
         if sweep["leave_state"] is None:
             last = sweep["steps"][-1]["total_tags"] if sweep["steps"] else None
@@ -1045,14 +1444,297 @@ class SweepRunner:
         })
         return sweep, ok
 
+    def _full_run_leave_state(self, last_tags: int) -> str:
+        """The leave-state wording when every planned step ran:
+        sim + gateway sit at the last executed step, still
+        polling (gate mode adds its max-configuration note)."""
+        if self.mode == "gate":
+            return (
+                f"simulator + gateway left at the last executed step "
+                f"({last_tags} tags) — still configured and polling. "
+                f"The simulator stays at the max configuration "
+                f"({self._max_total} tags); the gateway is left gated "
+                f"to the last step's devices."
+            )
+        return (
+            f"simulator + gateway left at the last executed step "
+            f"({last_tags} tags) — still configured and polling."
+        )
+
+    def _execute_step(self, sweep: dict, index: int, total_steps: int,
+                      tags: int, refined: bool = False):
+        """Run one step (ladder or refinement) with the full
+        progress + failure handling both share. Returns
+        ``(outcome, row)`` where outcome is ``"measured"``
+        (row appended), ``"stopped"``, ``"failed"`` (a failed
+        row was recorded) or ``"aborted"`` (the sweep's abort
+        record was set). The caller owns the run's state/ok
+        bookkeeping for the outcome."""
+        started = {
+            "event": "step_started",
+            "index": index,
+            "total_steps": total_steps,
+            "total_tags": tags,
+        }
+        if refined:
+            started["refined"] = True
+        self._emit_progress(started)
+        try:
+            row = self._run_step(tags, refined=refined)
+        except _SweepStopped:
+            sweep["leave_state"] = (
+                f"the sweep was stopped during setup of the "
+                f"{tags}-tag step, before it was measured; "
+                f"simulator + gateway left as that step's "
+                f"partial setup left them."
+            )
+            return "stopped", None
+        except StepFailed as exc:
+            self._record_failed_step(
+                sweep, index, total_steps, tags, str(exc),
+                refined=refined,
+            )
+            return "failed", None
+        except RETRYABLE_TRANSPORT as exc:
+            # Chunk N: a transient transport failure anywhere
+            # inside a step's execution — the calls the bounded
+            # retries don't cover (exports, device writes, sim
+            # calls), or one that outlasted them — is recorded as
+            # THIS step's failure, with the transport problem
+            # named. It must never escape as a bare fatal: the
+            # Dec 8 prune smoke run died exactly that way (a raw
+            # ConnectionResetError, no step rows, sweep state
+            # just "failed").
+            self._record_failed_step(
+                sweep, index, total_steps, tags,
+                f"gateway {_transport_label(exc)} during the "
+                f"{tags}-tag step's execution — a transient "
+                f"transport failure; the step is recorded as "
+                f"failed rather than aborting the sweep with "
+                f"a raw transport error",
+                refined=refined,
+            )
+            return "failed", None
+        except SweepError as exc:
+            self.log(f"sweep aborted at step {tags} tags: {exc}")
+            sweep["aborted"] = {"at_total_tags": tags, "reason": str(exc)}
+            note = self._misalignment_note()
+            if note is not None:
+                # The abort landed after the sim was reconfigured
+                # for this step (chunk R): "as they were before
+                # the step" would be a lie — name both
+                # configurations instead.
+                sweep["leave_state"] = (
+                    f"the sweep aborted during the {tags}-tag step "
+                    f"after its setup had begun. {note}"
+                )
+            else:
+                sweep["leave_state"] = (
+                    f"simulator + gateway left as they were before the "
+                    f"{tags}-tag step (the sweep aborted before "
+                    f"completing it)."
+                )
+            return "aborted", None
+        sweep["steps"].append(row)
+        self._emit_progress({
+            "event": "step_completed",
+            "index": index,
+            "total_steps": total_steps,
+            "step": row,
+        })
+        eff = row["poll_efficiency_pct"]
+        self.log(
+            f"step {tags} tags: {row['values_read_per_sec']} values/s, "
+            f"efficiency {eff}% (threshold {self.threshold}%)"
+        )
+        return "measured", row
+
+    # -- knee refinement (chunk P) ----------------------------------------------
+    def _knee_bracket(self, rows: list) -> tuple[int, int] | None:
+        """The knee bracket among measured rows: ``(P, F)`` where
+        F is the LOWEST failing total and P is the highest
+        passing total below F — or 0 when no measured step below
+        F passed (the all-fail case: the bracket is (0, smallest
+        step), and 0 needs no measurement). None when nothing
+        failed (the knee was not reached, so there is nothing to
+        refine)."""
+        failing = []
+        passing_below = []
+        for row in rows:
+            if row.get("status") != "measured":
+                continue
+            eff = row.get("poll_efficiency_pct")
+            if not isinstance(eff, (int, float)):
+                continue
+            if eff < self.threshold:
+                failing.append(row["total_tags"])
+        if not failing:
+            return None
+        failing_total = min(failing)
+        for row in rows:
+            if row.get("status") != "measured":
+                continue
+            eff = row.get("poll_efficiency_pct")
+            if (
+                isinstance(eff, (int, float))
+                and eff >= self.threshold
+                and row["total_tags"] < failing_total
+            ):
+                passing_below.append(row["total_tags"])
+        return (max(passing_below) if passing_below else 0), failing_total
+
+    def _refine_candidate(self, passing_tags: int,
+                          failing_tags: int) -> int | None:
+        """The next bisection total inside (P, F), or None when
+        the bracket cannot be narrowed further. Prune mode: the
+        integer tag midpoint (a midpoint equal to either end
+        means the totals are adjacent — stop; a midpoint below
+        the device count cannot be a step — stop). Gate mode:
+        the midpoint in DEVICE counts, so the candidate is
+        always a whole-device total (a midpoint device count
+        equal to either end's means the ends are adjacent
+        devices — stop)."""
+        if self.mode == "gate":
+            per_device = self._per_device_tags
+            low_devices = passing_tags // per_device
+            high_devices = failing_tags // per_device
+            mid_devices = (low_devices + high_devices) // 2
+            if mid_devices in (low_devices, high_devices):
+                return None
+            return mid_devices * per_device
+        mid = (passing_tags + failing_tags) // 2
+        if mid in (passing_tags, failing_tags) or mid < self.devices:
+            return None
+        return mid
+
+    def _run_refinement(self, sweep: dict) -> tuple[str, int]:
+        """Bisect the ladder's knee bracket with extra steps
+        (chunk P). Returns ``(outcome, measured_count)`` —
+        outcome ``"clean"`` when the refinement phase ended on
+        its own terms (no bracket, tolerance met, budget spent,
+        or the bracket cannot narrow further), else the
+        outcome of the step that ended it (``"stopped"`` /
+        ``"failed"`` / ``"aborted"``), whose side effects
+        :meth:`_execute_step` already recorded. The sweep's
+        ``refinement`` record tracks the measured refinement
+        totals and the current bracket after every step, so it
+        is truthful even when a later step ends the phase
+        early."""
+        info = sweep["refinement"]
+        if not self.refine or self.refine_max_steps <= 0:
+            return "clean", 0
+        bracket = self._knee_bracket(sweep["steps"])
+        if bracket is None:
+            return "clean", 0
+        passing_tags, failing_tags = bracket
+        info["bracket"] = {
+            "passing_tags": passing_tags,
+            "failing_tags": failing_tags,
+            "width_tags": failing_tags - passing_tags,
+        }
+        self.log(
+            f"refinement: the ladder bracketed the knee between "
+            f"{passing_tags:,} and {failing_tags:,} tags; bisecting "
+            f"(tolerance {self.refine_tolerance_tags:,} tags, budget "
+            f"{self.refine_max_steps} step(s))"
+        )
+        # Progress total for refinement steps: the ladder's count
+        # plus the full refinement budget — the run's maximum
+        # possible step count (ladder events keep their own
+        # ladder-only total, as before).
+        total_steps = (
+            len(sweep["profile"]["steps_planned"]) + self.refine_max_steps
+        )
+        executed = 0
+        while executed < self.refine_max_steps:
+            if failing_tags - passing_tags <= self.refine_tolerance_tags:
+                break
+            mid = self._refine_candidate(passing_tags, failing_tags)
+            if mid is None:
+                break
+            if self._stop_requested():
+                done = (
+                    sweep["steps"][-1]["total_tags"]
+                    if sweep["steps"] else None
+                )
+                sweep["leave_state"] = (
+                    f"the sweep was stopped before the {mid}-tag "
+                    f"refinement step; simulator + gateway left at "
+                    f"the last executed step ({done} tags) — still "
+                    f"configured and polling."
+                )
+                return "stopped", executed
+            outcome, row = self._execute_step(
+                sweep, len(sweep["steps"]), total_steps, mid,
+                refined=True,
+            )
+            if outcome != "measured":
+                return outcome, executed
+            executed += 1
+            info["ran"] = True
+            info["steps"].append(mid)
+            if row["poll_efficiency_pct"] >= self.threshold:
+                passing_tags = mid
+            else:
+                failing_tags = mid
+            info["bracket"] = {
+                "passing_tags": passing_tags,
+                "failing_tags": failing_tags,
+                "width_tags": failing_tags - passing_tags,
+            }
+            self.log(
+                f"refinement: bracket now ({passing_tags:,}, "
+                f"{failing_tags:,}) — {failing_tags - passing_tags:,} "
+                f"tags apart"
+            )
+        return "clean", executed
+
+    def _misalignment_note(self) -> str | None:
+        """The leave-state warning for a prune step that failed
+        AFTER the simulator was reconfigured (chunk R): the sim
+        now serves this step's tag set while the gateway's actual
+        tag state is unverified — the Dec 8 failure left a
+        gateway polling 250k tags against a 50k sim, error-
+        storming until a human realigned them. Names BOTH
+        configurations (the sim's tag total and the step's
+        expected enabled tag total). None when the step in
+        flight never reconfigured the sim, in which case the
+        plain leave-state wording is the truthful one."""
+        if self._misalign_context is None:
+            return None
+        sim_tags, expected_enabled = self._misalign_context
+        note = (
+            f"the simulator was reconfigured to {sim_tags} tags "
+            f"for this step while the gateway was expected to "
+            f"hold {expected_enabled} enabled tags — sim and "
+            f"gateway may be MISALIGNED (the gateway could be "
+            f"polling a different tag set than the simulator "
+            f"serves, which floods it with Modbus errors); do "
+            f"not trust the current polling state — realign them "
+            f"before measuring (re-run the sweep, or redo the "
+            f"manual setup in docs/SETUP.md §1–§4)"
+        )
+        if self._prune_repairs_attempted:
+            note += (
+                f" (the step's post-restart repair already "
+                f"attempted {self._prune_repairs_attempted} "
+                f"repair round(s) and the tree still did not "
+                f"match — the gateway's config may need a manual "
+                f"check)"
+            )
+        return note
+
     def _record_failed_step(self, sweep: dict, index: int,
                             total_steps: int, tags: int,
-                            reason: str) -> None:
+                            reason: str, refined: bool = False) -> None:
         """Append a failed step row for ``tags`` with ``reason``,
         emit the step_completed progress snapshot, and set the
         sweep's leave-state. Shared by the StepFailed path and
         chunk N's transport-failure conversion, so both land in
-        the report identically."""
+        the report identically. When the step had already
+        reconfigured the simulator (a prune step failing from
+        its import phase onward), the leave-state carries the
+        misalignment warning naming both configurations."""
         self.log(f"step {tags} tags: FAILED — {reason}")
         row = {
             "total_tags": tags,
@@ -1061,6 +1743,8 @@ class SweepRunner:
             "status": "failed",
             "failure_reason": reason,
         }
+        if refined:
+            row["refined"] = True
         sweep["steps"].append(row)
         self._emit_progress({
             "event": "step_completed",
@@ -1072,6 +1756,9 @@ class SweepRunner:
             f"simulator + gateway left mid-setup for the "
             f"{tags}-tag step, which failed: {reason}"
         )
+        note = self._misalignment_note()
+        if note is not None:
+            sweep["leave_state"] += f" — and {note}"
 
     # -- one-time preparation ---------------------------------------------------
     def _prepare(self, sweep: dict, steps: list[int]):
@@ -1229,17 +1916,22 @@ class SweepRunner:
         return folders, devices, cfg.tag_provider
 
     # -- one step -------------------------------------------------------------
-    def _run_step(self, total_tags: int) -> dict:
+    def _run_step(self, total_tags: int, refined: bool = False) -> dict:
         """Dispatch to the mode's step implementation. Both share
         the helpers below (auth, trial guard, plan building, device
         ensuring, sim reconfigure, import, stats reset, scan +
         settle, measure); they differ in how the step's tag set is
-        established on the gateway."""
+        established on the gateway. ``refined`` marks a
+        knee-refinement step (chunk P) on the recorded row."""
+        # A fresh step has not reconfigured the sim yet (chunk R):
+        # the prune path sets this once its reconfigure lands.
+        self._misalign_context = None
         if self.mode == "prune":
-            return self._run_step_prune(total_tags)
-        return self._run_step_gate(total_tags)
+            return self._run_step_prune(total_tags, refined=refined)
+        return self._run_step_gate(total_tags, refined=refined)
 
-    def _run_step_gate(self, total_tags: int) -> dict:
+    def _run_step_gate(self, total_tags: int,
+                       refined: bool = False) -> dict:
         # 0. Auth first: a step that cannot write to the gateway must
         # fail before ANYTHING is changed (sim included).
         self._require_auth()
@@ -1260,9 +1952,11 @@ class SweepRunner:
         # 5. Measure with the standard benchmark path; the report
         # is rescoped to this step's enabled subset.
         report = self._measure(total_tags)
-        return step_row(total_tags, enabled_count, report, self.mode)
+        return step_row(total_tags, enabled_count, report, self.mode,
+                        refined=refined)
 
-    def _run_step_prune(self, total_tags: int) -> dict:
+    def _run_step_prune(self, total_tags: int,
+                        refined: bool = False) -> dict:
         """One prune-mode step (chunk K sequence, restored by
         chunk M): the gateway is fully re-set-up for exactly this
         step's tag set, so the measurement is of a TRUE N-tag
@@ -1272,6 +1966,10 @@ class SweepRunner:
         self._require_auth()
         # 1. Trial guard.
         self._trial_guard()
+        # Repair rounds used by THIS step (chunk S): reset here so
+        # a previous step's count never leaks into this step's row
+        # or misalignment note.
+        self._prune_repairs_attempted = 0
         # 2. Build the step plan locally (a read-only status read —
         # the sim keeps running its previous configuration).
         plan_folders, devices, provider = self._build_plan(total_tags)
@@ -1291,6 +1989,14 @@ class SweepRunner:
         # locally built plan) for the import.
         devices, provider = self._configure_sim(total_tags)
         folders = self._fetch_tag_folders(devices)
+        # From here on the sim serves THIS step's tag set: any
+        # failure leaves sim and gateway potentially misaligned,
+        # so record both configurations for the leave-state
+        # (chunk R — see _misalignment_note).
+        self._misalign_context = (
+            total_tags,
+            sum(len(f.get("tags") or []) for f in folders.values()),
+        )
         # 6. Chunked tag import.
         self._import_tags(devices, folders, provider)
         # 7. Verify via a fresh export: the ENABLED tag count under
@@ -1304,6 +2010,21 @@ class SweepRunner:
         # there is nothing stale executing, so no restart.
         if disabled > 0:
             self._restart_gateway(disabled)
+            # 8b. Post-restart verification + repair (chunks R
+            # and S): the config the RESTARTED gateway loaded is
+            # what will actually poll, and — observed live Dec 8
+            # — it intermittently does NOT reflect a disable
+            # import the pre-restart export had verified (the
+            # tree came back fully enabled). Re-export and
+            # verify the enabled count equals the step plan
+            # BEFORE the stats reset / scan / settle; a mismatch
+            # is repaired in a bounded loop (re-disable stale
+            # tags, or re-import the plan) and re-verified after
+            # each repair restart — a mismatch that survives the
+            # budget fails the step here, not as a garbage
+            # measurement.
+            self._verify_and_repair_after_restart(
+                folders, devices, provider)
         # 9. Reset the sim's counters — AFTER any restart, so the
         # settle check below sees only clean steady-state traffic
         # and errors (the error gate is meaningless against
@@ -1315,7 +2036,9 @@ class SweepRunner:
         # the sim runs THIS step's configuration, so the report
         # already describes the step exactly.
         report = self._measure(total_tags)
-        return step_row(total_tags, self.devices, report, self.mode)
+        return step_row(total_tags, self.devices, report, self.mode,
+                        refined=refined,
+                        prune_repairs=self._prune_repairs_attempted)
 
     def _gate_devices(self, total_tags: int) -> int:
         """Set the device enable states for a step and verify
@@ -1749,7 +2472,136 @@ class SweepRunner:
             f"{_TAG_ROOT} — exactly the step plan"
         )
 
-    def _restart_gateway(self, disabled_count: int) -> None:
+    def _post_restart_mismatch_reason(self, expected: int,
+                                      actual: int, provider: str,
+                                      checks: list, rounds: int) -> str:
+        """The post-restart mismatch failure (chunk R wording,
+        kept verbatim at the head so the chunk R tests still
+        pin it). When repair rounds were attempted, the history
+        is appended: the rounds spent and the enabled counts
+        seen after each restart, so the report shows whether
+        the tree was converging or stuck."""
+        reason = (
+            f"post-restart config mismatch: expected {expected} "
+            f"enabled tags, found {actual} — the prune's "
+            f"disable import did not survive the gateway "
+            f"restart (the pre-restart export verified it, but "
+            f"the restarted gateway loaded a different tree "
+            f"under [{provider}]{_TAG_ROOT}); refusing to "
+            f"measure against an unverified tree"
+        )
+        if rounds:
+            seen = ", ".join(str(c) for c in checks)
+            reason += (
+                f"; prune repair attempted {rounds} round(s) "
+                f"(enabled counts seen after each restart: "
+                f"{seen}) and the tree still did not match the "
+                f"step plan"
+            )
+        return reason
+
+    def _verify_and_repair_after_restart(self, folders, devices,
+                                         provider: str) -> int:
+        """Post-restart verification + repair (prune mode, chunks
+        R and S): after the gateway restart + readiness wait,
+        RE-EXPORT the tree and require the ENABLED count to
+        equal the step plan before anything is measured. The
+        pre-restart verify proved the config STORE held the
+        prune's disables; this one proves the config the
+        restarted gateway actually LOADED does — observed live
+        on Ignition 8.3.10 (Dec 8 2026) that it intermittently
+        does not (the tree came back fully enabled), and
+        measuring anyway would record the stale tags' error
+        flood as this step's result (or abort later,
+        misaligned). Runs only when a restart happened.
+
+        Repair loop (chunk S): on a mismatch, and while the
+        repair budget (``prune_repair_rounds``) remains, repair
+        and re-verify after another restart:
+
+        - too many enabled tags: re-export, re-diff and
+          re-disable the stale ones (the same
+          :meth:`_disable_stale_tags` the step used);
+        - too few enabled tags: re-import the step's plan
+          (which re-enables what the restart lost).
+
+        Each repair restart waits the prune settle first (see
+        :meth:`_restart_gateway`). A round that changes
+        nothing — the re-diff found no stale tags to disable
+        while the count is still wrong — fails the step at
+        once: there is nothing left to repair with, and
+        burning more restarts cannot help. When the budget is
+        spent with the tree still mismatched, the step fails
+        with the chunk R mismatch message plus the repair
+        history. With ``prune_repair_rounds`` 0 the loop is
+        the chunk R verify-once behaviour exactly. Returns the
+        repair rounds used (0 when the first check matched),
+        recorded on the step row."""
+        expected = sum(len(f.get("tags") or []) for f in folders.values())
+        checks = [self._count_enabled_tags(provider)]
+        rounds = 0
+        while checks[-1] != expected:
+            actual = checks[-1]
+            if rounds >= self.prune_repair_rounds:
+                break
+            rounds += 1
+            self._prune_repairs_attempted = rounds
+            if actual > expected:
+                actioned = self._disable_stale_tags(folders, provider)
+                action = f"disabled {actioned} stale tag(s)"
+            else:
+                self._import_tags(devices, folders, provider)
+                actioned = expected
+                action = (
+                    f"re-imported the {expected:,}-tag plan "
+                    f"(re-enabling what the restart lost)"
+                )
+            if actioned == 0:
+                # Nothing changed, so a restart cannot help:
+                # fail now instead of burning restarts on a
+                # tree the repair cannot move.
+                raise StepFailed(
+                    self._post_restart_mismatch_reason(
+                        expected, actual, provider, checks, rounds
+                    ) + (
+                        f"; repair round {rounds} changed nothing "
+                        f"({action}) while the count stayed at "
+                        f"{actual} — nothing left to repair with"
+                    )
+                )
+            self.log(
+                f"tags: post-restart repair round {rounds}: "
+                f"{action}; restarting the gateway and "
+                f"re-verifying"
+            )
+            self._restart_gateway(
+                actioned,
+                reason=(
+                    f"gateway restart: post-restart repair round "
+                    f"{rounds} {action}; running the restart "
+                    f"command"
+                ),
+            )
+            checks.append(self._count_enabled_tags(provider))
+        actual = checks[-1]
+        if actual != expected:
+            raise StepFailed(
+                self._post_restart_mismatch_reason(
+                    expected, actual, provider, checks, rounds
+                )
+            )
+        self._prune_repairs_attempted = rounds
+        self.log(
+            f"tags: post-restart verification passed — {actual} "
+            f"enabled tag(s) under {_TAG_ROOT}, exactly the step "
+            f"plan, in the config the restarted gateway loaded"
+            + (f" (after {rounds} repair round(s))"
+               if rounds else "")
+        )
+        return rounds
+
+    def _restart_gateway(self, disabled_count: int,
+                         *, reason: str | None = None) -> None:
         """Restart the gateway after a prune that disabled tags,
         and wait until it reports ready. The disable import updated
         the config store, but — observed live on Ignition 8.3.10,
@@ -1759,7 +2611,17 @@ class SweepRunner:
         which the identical config polls with zero errors. Without
         a configured restart command the step fails loudly here:
         measuring anyway would record the stale tags' error flood
-        as this step's result."""
+        as this step's result.
+
+        Prune settle (chunk S): before the restart command runs,
+        the step waits ``prune_settle_seconds`` (when > 0) — the
+        Dec 8 failure showed a disable import the pre-restart
+        export had verified can still be lost across the restart,
+        and the working theory is the config write landing too
+        close to the restart boundary. The wait is stop-aware
+        (via :meth:`_sleep`). ``reason`` names the restart in
+        the log for repair restarts; the initial prune restart
+        keeps the original wording."""
         command = self.gateway_restart_cmd
         if not command:
             raise StepFailed(
@@ -1775,10 +2637,21 @@ class SweepRunner:
                 f"(dashboard) so the sweep can restart it; refusing "
                 f"to measure a contaminated step"
             )
+        if self.prune_settle_seconds > 0:
+            self.log(
+                f"prune settle: waiting "
+                f"{self.prune_settle_seconds:g}s after the import "
+                f"before restarting, so the config write has time "
+                f"to land"
+            )
+            self._sleep(self.prune_settle_seconds)
         self.log(
-            f"gateway restart: the prune disabled {disabled_count} "
-            f"stale tag(s); running the restart command so the "
-            f"gateway stops polling them"
+            reason or (
+                f"gateway restart: the prune disabled "
+                f"{disabled_count} stale tag(s); running the "
+                f"restart command so the gateway stops polling "
+                f"them"
+            )
         )
         try:
             exit_code = self.restart_runner(command)
@@ -1822,6 +2695,12 @@ class SweepRunner:
                     return
                 last = f"HTTP {status}, state={state!r}"
                 last_transport = None
+            except ReauthError:
+                # A failed re-auth (chunk R) is unrecoverable, not
+                # a readiness delay: don't bury it in the poll loop
+                # until the timeout — let it abort the run with
+                # its own reason.
+                raise
             except SweepError as exc:
                 # Includes TransportError (the real HttpClient's
                 # converted transport failures).
@@ -2043,17 +2922,24 @@ def _name_scheme(devices: dict) -> tuple[str, int]:
 
 
 def step_row(total_tags: int, device_count: int, report: dict,
-             mode: str = "gate") -> dict:
+             mode: str = "gate", refined: bool = False,
+             prune_repairs: int = 0) -> dict:
     """The sweep's per-step summary row from a benchmark report.
     ``mode`` is the sweep mode that produced the step — recorded
-    on every row so a saved report is self-describing."""
+    on every row so a saved report is self-describing.
+    ``refined`` marks a knee-refinement step (chunk P): the row
+    carries ``refined: true``; ladder rows omit the key.
+    ``prune_repairs`` (chunk S) is the repair rounds the step's
+    post-restart verification needed: the row carries
+    ``prune_repairs`` when > 0; steps that verified first time
+    omit the key."""
     profile = report.get("profile") or {}
     derived = report.get("derived") or {}
     totals = (report.get("results") or {}).get("totals") or {}
     summary = (report.get("gateway_performance") or {}).get("summary") or {}
     rate_ms = profile.get("tag_group_rate_ms") or 1000
     vpc = profile.get("values_per_poll_cycle") or 0
-    return {
+    row = {
         "total_tags": total_tags,
         "device_count": device_count,
         "mode": mode,
@@ -2066,15 +2952,28 @@ def step_row(total_tags: int, device_count: int, report: dict,
         "gateway_ping_ms_p95": summary.get("ping_ms_p95"),
         "report": report,
     }
+    if refined:
+        row["refined"] = True
+    if prune_repairs:
+        row["prune_repairs"] = prune_repairs
+    return row
 
 
 def compute_headline(sweep: dict) -> dict:
     """Max sustainable values/sec: the highest values/sec among steps
     at/above the efficiency threshold, and the tag count it was
-    achieved at. knee_reached is True when a measured step fell below
-    the threshold (the sweep bracketed the knee); when every planned
-    step passed, the knee lies above the largest step."""
+    achieved at — computed over ALL measured steps, ladder and
+    knee-refinement steps alike (chunk P). knee_reached is True when
+    a measured step fell below the threshold (the sweep bracketed
+    the knee); when every planned step passed, the knee lies above
+    the largest step. When refinement ran, the statement names the
+    refined bracket and the headline carries it as
+    ``knee_bracket_tags``."""
     threshold = sweep["profile"]["threshold_pct"]
+    refinement = sweep.get("refinement") or {}
+    refined_bracket = (
+        refinement.get("bracket") if refinement.get("ran") else None
+    )
     measured = [r for r in sweep["steps"] if r.get("status") == "measured"]
     passing = [
         r for r in measured
@@ -2103,13 +3002,27 @@ def compute_headline(sweep: dict) -> dict:
             "knee_reached": bool(below),
         }
         if below:
-            headline["statement"] = (
-                f"max sustainable throughput is "
-                f"{best['values_read_per_sec']:,.2f} values/s at "
-                f"{best['total_tags']:,} tags; the next step up fell "
-                f"below {threshold:g}% efficiency, so the knee is "
-                f"bracketed there"
-            )
+            if refined_bracket:
+                headline["knee_bracket_tags"] = [
+                    refined_bracket["passing_tags"],
+                    refined_bracket["failing_tags"],
+                ]
+                headline["statement"] = (
+                    f"max sustainable throughput is "
+                    f"{best['values_read_per_sec']:,.2f} values/s at "
+                    f"{best['total_tags']:,} tags; knee refined to "
+                    f"between {refined_bracket['passing_tags']:,} and "
+                    f"{refined_bracket['failing_tags']:,} tags "
+                    f"({refined_bracket['width_tags']:,} apart)"
+                )
+            else:
+                headline["statement"] = (
+                    f"max sustainable throughput is "
+                    f"{best['values_read_per_sec']:,.2f} values/s at "
+                    f"{best['total_tags']:,} tags; the next step up fell "
+                    f"below {threshold:g}% efficiency, so the knee is "
+                    f"bracketed there"
+                )
         elif ran_all:
             headline["statement"] = (
                 f"every step held at/above {threshold:g}% efficiency — "
@@ -2131,12 +3044,30 @@ def compute_headline(sweep: dict) -> dict:
         "knee_reached": bool(below),
     }
     if below:
-        headline["statement"] = (
-            f"no step sustained {threshold:g}% efficiency — even the "
-            f"smallest step ({below[0]['total_tags']:,} tags) fell "
-            f"below threshold, so the knee is below the smallest step; "
-            f"add smaller steps to bracket it"
-        )
+        if refined_bracket:
+            # Downward refinement ran and still nothing passed:
+            # the bracket's floor is 0 (no passing step exists).
+            headline["knee_bracket_tags"] = [
+                refined_bracket["passing_tags"],
+                refined_bracket["failing_tags"],
+            ]
+            headline["statement"] = (
+                f"no step sustained {threshold:g}% efficiency — knee "
+                f"refined to between "
+                f"{refined_bracket['passing_tags']:,} and "
+                f"{refined_bracket['failing_tags']:,} tags "
+                f"({refined_bracket['width_tags']:,} apart), so the "
+                f"knee is below the smallest ladder step; add smaller "
+                f"steps to bracket it"
+            )
+        else:
+            smallest = min(r["total_tags"] for r in below)
+            headline["statement"] = (
+                f"no step sustained {threshold:g}% efficiency — even "
+                f"the smallest step ({smallest:,} tags) fell below "
+                f"threshold, so the knee is below the smallest step; "
+                f"add smaller steps to bracket it"
+            )
     elif sweep.get("aborted"):
         headline["statement"] = (
             f"the sweep aborted before any step was measured: "
@@ -2219,17 +3150,31 @@ def render_sweep_markdown(sweep: dict) -> str:
             f"| Gateway restart command | "
             f"{'configured' if profile.get('gateway_restart_cmd_configured') else 'not configured'} |"
         )
+        lines.append(
+            f"| Prune settle (s) | "
+            f"{_fmt(profile.get('prune_settle_seconds'))} |"
+        )
+        lines.append(
+            f"| Prune repair rounds | "
+            f"{_fmt(profile.get('prune_repair_rounds'))} |"
+        )
     else:
         lines.append(
             f"| Max configuration | {_fmt(profile.get('max_total_tags'))} tags "
             f"({_fmt(profile.get('per_device_tags'))} per device, device-gated) |"
         )
+    lines.append(
+        f"| Gateway re-auth | "
+        f"{'configured' if profile.get('gateway_reauth_configured') else 'not configured'} |"
+    )
     lines += [
         f"| Tag group | {profile['tag_group']} "
         f"({_fmt(profile['tag_group_rate_ms'])} ms) |",
         f"| Efficiency threshold | {_fmt(profile['threshold_pct'])}% |",
         f"| Step duration (s) | {_fmt(profile['step_duration_seconds'])} |",
         f"| Settle (s) | {_fmt(profile['settle_seconds'])} |",
+        f"| Knee refinement | "
+        f"{'on — bisect the bracket to ≤ ' + _fmt(profile.get('refine_tolerance_tags')) + ' tags, up to ' + str(profile.get('refine_max_steps')) + ' extra step(s)' if profile.get('refine') else 'off'} |",
         f"| Steps planned | "
         f"{', '.join(f'{n:,}' for n in profile['steps_planned'])} |",
         f"| Gateway | {sweep.get('gateway_url')} |",
@@ -2241,10 +3186,17 @@ def render_sweep_markdown(sweep: dict) -> str:
         "Effective interval (ms) | Errors | Gateway ping p95 (ms) | Status |",
         "|---|---|---|---|---|---|---|---|",
     ]
+    any_refined = False
+    any_repairs = False
     for row in sweep["steps"]:
+        mark = " †" if row.get("refined") else ""
+        any_refined = any_refined or bool(row.get("refined"))
+        if row.get("prune_repairs"):
+            mark += " ‡"
+            any_repairs = True
         if row.get("status") == "measured":
             lines.append(
-                f"| {_fmt(row['total_tags'])} | "
+                f"| {_fmt(row['total_tags'])}{mark} | "
                 f"{_fmt(row.get('demand_values_per_sec'))} | "
                 f"{_fmt(row.get('values_read_per_sec'))} | "
                 f"{_fmt(row.get('poll_efficiency_pct'))}% | "
@@ -2254,9 +3206,26 @@ def render_sweep_markdown(sweep: dict) -> str:
             )
         else:
             lines.append(
-                f"| {_fmt(row['total_tags'])} | — | — | — | — | — | — | "
+                f"| {_fmt(row['total_tags'])}{mark} | — | — | — | — | — | — | "
                 f"FAILED: {row.get('failure_reason', '')} |"
             )
+    if any_refined:
+        lines += [
+            "",
+            "† Knee-refinement step — a bisection inside the "
+            "ladder's pass/fail bracket, measured after the ladder "
+            "finished (chunk P). Rows are in execution order.",
+        ]
+    if any_repairs:
+        lines += [
+            "",
+            "‡ Prune-repair step — the post-restart verification "
+            "found the restarted gateway's tree wrong (the prune's "
+            "disable import did not survive the restart) and the "
+            "step re-applied the prune / re-imported the plan and "
+            "restarted again (chunk S). The step's "
+            "``prune_repairs`` count is the repair rounds used.",
+        ]
     if sweep.get("aborted"):
         lines += [
             "",
@@ -2308,6 +3277,51 @@ def dry_plan_lines(args, steps: list[int]) -> list[str]:
     return _dry_plan_lines_gate(args, steps)
 
 
+def _reauth_plan_line(args) -> str:
+    """The gateway re-auth line shared by both modes' dry plans
+    (chunk R): configured only when BOTH the command and the
+    auth file are available (argument or environment). Neither
+    value is ever printed — just the state."""
+    configured = bool(
+        (getattr(args, "gateway_reauth_cmd", None)
+         or os.environ.get("GATEWAY_REAUTH_CMD"))
+        and (getattr(args, "gateway_auth_file", None)
+             or os.environ.get("GATEWAY_AUTH_FILE"))
+    )
+    if configured:
+        return (
+            "  re-auth:    gateway re-auth configured — an HTTP 401 "
+            "from the gateway (a session a restart forgot) runs "
+            "the re-auth command once, reloads the credentials "
+            "from the auth file, and retries the failed call once"
+        )
+    return (
+        "  re-auth:    gateway re-auth NOT configured — an HTTP 401 "
+        "from the gateway (e.g. a session lost to a gateway "
+        "restart) fails the call as-is; set --gateway-reauth-cmd "
+        "+ --gateway-auth-file (or GATEWAY_REAUTH_CMD + "
+        "GATEWAY_AUTH_FILE) to recover"
+    )
+
+
+def _refine_plan_line(args) -> str:
+    """The knee-refinement line shared by both modes' dry plans
+    (chunk P): the settings, or the off state."""
+    if not getattr(args, "refine", True):
+        return (
+            "  refine:     knee refinement off (--no-refine) — the "
+            "headline keeps the ladder's bracket as-is"
+        )
+    tolerance = getattr(args, "refine_tolerance", REFINE_DEFAULT_TOLERANCE_TAGS)
+    max_steps = getattr(args, "refine_max_steps", REFINE_DEFAULT_MAX_STEPS)
+    return (
+        f"  refine:     knee refinement on — after the ladder, "
+        f"bisect the pass/fail bracket until it is <= "
+        f"{tolerance:,} tags wide or {max_steps} refinement "
+        f"step(s) are spent"
+    )
+
+
 def _dry_plan_lines_gate(args, steps: list[int]) -> list[str]:
     rate_ms = dict(TAG_GROUPS).get(args.tag_group, 1000)
     max_total = max(steps)
@@ -2349,12 +3363,32 @@ def _dry_plan_lines_gate(args, steps: list[int]) -> list[str]:
         "  stop rule:  run while efficiency >= threshold; after the "
         "first step below it, run exactly one more step to confirm "
         "the knee, then stop",
+        _refine_plan_line(args),
         "  auth:       GATEWAY_COOKIE + GATEWAY_CSRF_TOKEN must be in "
         "the environment (checked before the setup and per step)",
+        _reauth_plan_line(args),
         "  leave-state: sim stays at the max configuration; gateway "
         "stays gated at the last executed step",
     ]
     return lines
+
+
+def _prune_repair_plan_line(args) -> str:
+    """The prune-repair line for the prune dry plan (chunk S):
+    the settle wait before a restart and the repair budget."""
+    settle = getattr(args, "prune_settle_seconds",
+                     PRUNE_SETTLE_DEFAULT_S)
+    rounds = getattr(args, "prune_repair_rounds",
+                     PRUNE_REPAIR_DEFAULT_ROUNDS)
+    return (
+        f"  prune repair: after a disable import, wait "
+        f"{settle:g}s before restarting so the config write "
+        f"has time to land; if the post-restart verification "
+        f"still finds a mismatch, repair in up to {rounds} "
+        f"round(s) — re-disable stale tags (too many enabled) "
+        f"or re-import the plan (too few) — and re-verify after "
+        f"each repair restart"
+    )
 
 
 def _dry_plan_lines_prune(args, steps: list[int]) -> list[str]:
@@ -2377,7 +3411,8 @@ def _dry_plan_lines_prune(args, steps: list[int]) -> list[str]:
         f"configuration, clone/create devices, PUT sim config, "
         f"import tags per device, verify the enabled tag count via "
         f"export, restart the gateway if the prune disabled any "
-        f"tags, reset sim stats, scan, settle (zero-error gate), "
+        f"tags (then re-verify the enabled count via a post-restart "
+        f"export), reset sim stats, scan, settle (zero-error gate), "
         f"measure {args.step_duration:g}s",
         "  prune:      export the current tree, disable tags not in "
         "the step plan (the 8.3 tags API is export/import only — "
@@ -2398,6 +3433,7 @@ def _dry_plan_lines_prune(args, steps: list[int]) -> list[str]:
             "rather than measure a contaminated step; set "
             "--gateway-restart-cmd or GATEWAY_RESTART_CMD"
         )
+    lines.append(_prune_repair_plan_line(args))
     lines.append("  steps:")
     for tags in steps:
         demand = tags * 1000.0 / rate_ms
@@ -2409,8 +3445,10 @@ def _dry_plan_lines_prune(args, steps: list[int]) -> list[str]:
         "  stop rule:  run while efficiency >= threshold; after the "
         "first step below it, run exactly one more step to confirm "
         "the knee, then stop",
+        _refine_plan_line(args),
         "  auth:       GATEWAY_COOKIE + GATEWAY_CSRF_TOKEN must be in "
         "the environment (checked per step, before any change)",
+        _reauth_plan_line(args),
         "  leave-state: sim + gateway stay at the last executed step",
     ]
     return lines
@@ -2481,6 +3519,61 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "Defaults to the GATEWAY_RESTART_CMD "
                         "environment variable; a step that needs a "
                         "restart without one fails loudly")
+    p.add_argument("--gateway-reauth-cmd", default=None,
+                   help="shell command that re-authenticates to the "
+                        "gateway (re-login) and rewrites the auth "
+                        "file; run once when any gateway call returns "
+                        "HTTP 401 — a gateway restart can invalidate "
+                        "the session (cookie + CSRF) the sweep is "
+                        "holding. Defaults to the GATEWAY_REAUTH_CMD "
+                        "environment variable; needs "
+                        "--gateway-auth-file as well")
+    p.add_argument("--gateway-auth-file", default=None,
+                   help="path to the credentials file the re-auth "
+                        "command rewrites: exactly two lines — line "
+                        "1 the Cookie header value, line 2 the CSRF "
+                        "token. After a 401 the sweep reloads the "
+                        "credentials from this file and retries the "
+                        "failed call once. Defaults to the "
+                        "GATEWAY_AUTH_FILE environment variable")
+    p.add_argument("--refine", dest="refine", action="store_true",
+                   default=True,
+                   help="after the ladder, bisect the pass/fail "
+                        "bracket to pin the knee down (default: on)")
+    p.add_argument("--no-refine", dest="refine", action="store_false",
+                   help="disable knee refinement — the headline "
+                        "keeps the ladder's bracket as-is")
+    p.add_argument("--refine-tolerance", type=int,
+                   default=REFINE_DEFAULT_TOLERANCE_TAGS,
+                   help="knee refinement stops once the bracket is "
+                        "at most this many tags wide (default "
+                        f"{REFINE_DEFAULT_TOLERANCE_TAGS}; 0 = refine "
+                        "until the bracket is adjacent or the budget "
+                        "is spent)")
+    p.add_argument("--refine-max-steps", type=int,
+                   default=REFINE_DEFAULT_MAX_STEPS,
+                   help="maximum knee-refinement steps after the "
+                        f"ladder (default {REFINE_DEFAULT_MAX_STEPS}, "
+                        f"allowed 0-{REFINE_MAX_STEPS_LIMIT}; 0 "
+                        "disables refinement)")
+    p.add_argument("--prune-settle-seconds", type=float,
+                   default=PRUNE_SETTLE_DEFAULT_S,
+                   help="prune mode only: seconds to wait after a "
+                        "disable import before restarting the "
+                        "gateway, so the config write has time to "
+                        f"land (default {PRUNE_SETTLE_DEFAULT_S:g}, "
+                        f"allowed 0-{PRUNE_SETTLE_MAX_S:g}; 0 = "
+                        "restart at once)")
+    p.add_argument("--prune-repair-rounds", type=int,
+                   default=PRUNE_REPAIR_DEFAULT_ROUNDS,
+                   help="prune mode only: maximum repair rounds "
+                        "when the post-restart verification still "
+                        "finds a mismatch — re-disable stale tags "
+                        "(too many enabled) or re-import the plan "
+                        "(too few), then restart and re-verify "
+                        f"(default {PRUNE_REPAIR_DEFAULT_ROUNDS}, "
+                        f"allowed 0-{PRUNE_REPAIR_MAX_ROUNDS}; 0 = "
+                        "verify once and fail on mismatch)")
     p.add_argument("--out", default="reports",
                    help="output directory for the sweep report "
                         "(default reports/)")
@@ -2507,6 +3600,10 @@ def main(argv=None) -> int:
             # The whole-device ladder rule is gate mode's only;
             # prune steps are arbitrary totals.
             validate_step_ladder(steps, args.devices)
+        validate_refine_settings(args.refine_tolerance,
+                                 args.refine_max_steps)
+        validate_prune_repair_settings(args.prune_settle_seconds,
+                                       args.prune_repair_rounds)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -2534,6 +3631,13 @@ def main(argv=None) -> int:
         gateway_sample_interval=args.gateway_sample_interval,
         env=env,
         gateway_restart_cmd=args.gateway_restart_cmd,
+        gateway_reauth_cmd=args.gateway_reauth_cmd,
+        gateway_auth_file=args.gateway_auth_file,
+        refine=args.refine,
+        refine_tolerance_tags=args.refine_tolerance,
+        refine_max_steps=args.refine_max_steps,
+        prune_settle_seconds=args.prune_settle_seconds,
+        prune_repair_rounds=args.prune_repair_rounds,
     )
     sweep, ok = runner.run(steps)
     json_path, md_path = save_sweep(sweep, args.out)

@@ -30,8 +30,10 @@ from urllib.parse import parse_qs, urlparse
 
 from . import export as export_mod
 from . import report as report_mod
+from . import soak as soak_mod
 from . import sweep as sweep_mod
 from .config import Config
+from .faults import validate_fault
 from .gateway import GatewaySampler
 from .plan import TAG_GROUPS, build_plan
 
@@ -45,12 +47,31 @@ def _valid_report_id(report_id: str) -> bool:
 
 
 def _report_summary(report_id: str, report: dict) -> dict:
-    """Headline fields for one stored report (GET /api/reports list)."""
+    """Headline fields for one stored report (GET /api/reports list).
+
+    Benchmark reports carry the metric fields; sweep and soak
+    files carry a ``kind`` instead (their metrics live in their
+    own shapes) and list with null metrics plus their headline /
+    verdict line, so the three kinds are distinguishable in one
+    list."""
     profile = report.get("profile") or {}
     totals = (report.get("results") or {}).get("totals") or {}
     derived = report.get("derived") or {}
+    verdict = None
+    summary = report.get("summary")
+    if isinstance(summary, dict):
+        verdict = summary.get("verdict")  # endurance soak
+    if verdict is None:
+        card = report.get("scorecard")
+        if isinstance(card, dict):
+            verdict = card.get("verdict")  # benchmark report
+    if verdict is None:
+        headline = report.get("headline")
+        if isinstance(headline, dict):
+            verdict = headline.get("statement")  # capacity sweep
     return {
         "id": report_id,
+        "kind": report.get("kind"),
         "label": report.get("label"),
         "generated_at": report.get("generated_at"),
         "duration_s": profile.get("duration_seconds"),
@@ -60,6 +81,7 @@ def _report_summary(report_id: str, report: dict) -> dict:
         "poll_efficiency_pct": derived.get("poll_efficiency_pct"),
         "error_rate_pct": derived.get("error_rate_pct"),
         "gateway": report.get("gateway") or {},
+        "verdict": verdict,
     }
 
 # ---------------------------------------------------------------------------
@@ -154,6 +176,52 @@ def validate_sweep_body(body: dict, default_gateway_url: str | None):
     if err:
         return None, err
 
+    # Knee refinement (chunk P): after the ladder, bisect the
+    # pass/fail bracket. `refine` is a plain on/off bool; the two
+    # knobs are integers, range-checked by the sweep module's own
+    # validate_refine_settings (like the CLI and the runner).
+    refine = body.get("refine", True)
+    if not isinstance(refine, bool):
+        return None, "refine must be a boolean"
+    refine_tolerance_tags = body.get("refine_tolerance_tags", 5000)
+    if isinstance(refine_tolerance_tags, bool) or not isinstance(
+        refine_tolerance_tags, int
+    ):
+        return None, "refine_tolerance_tags must be an integer"
+    refine_max_steps = body.get("refine_max_steps", 4)
+    if isinstance(refine_max_steps, bool) or not isinstance(
+        refine_max_steps, int
+    ):
+        return None, "refine_max_steps must be an integer"
+    try:
+        sweep_mod.validate_refine_settings(
+            refine_tolerance_tags, refine_max_steps
+        )
+    except ValueError as exc:
+        return None, str(exc)
+
+    # Prune repair (chunk S): the settle wait before a restart
+    # and the post-restart repair budget. Validated by the sweep
+    # module's own validate_prune_repair_settings (like the CLI
+    # and the runner); recorded in the config for prune mode
+    # only (gate mode never restarts and never repairs).
+    prune_settle_seconds = body.get("prune_settle_seconds", 30)
+    if isinstance(prune_settle_seconds, bool) or not isinstance(
+        prune_settle_seconds, (int, float)
+    ):
+        return None, "prune_settle_seconds must be a number"
+    prune_repair_rounds = body.get("prune_repair_rounds", 2)
+    if isinstance(prune_repair_rounds, bool) or not isinstance(
+        prune_repair_rounds, int
+    ):
+        return None, "prune_repair_rounds must be an integer"
+    try:
+        sweep_mod.validate_prune_repair_settings(
+            prune_settle_seconds, prune_repair_rounds
+        )
+    except ValueError as exc:
+        return None, str(exc)
+
     label = body.get("label", "sweep")
     if not isinstance(label, str) or not label.strip():
         return None, "label must be a non-empty string"
@@ -180,6 +248,11 @@ def validate_sweep_body(body: dict, default_gateway_url: str | None):
         # are arbitrary totals.
         "max_total": steps[-1],
         "per_device_tags": per_device_tags,
+        # Knee refinement settings (chunk P), recorded in the
+        # status config alongside the run's own fields.
+        "refine": refine,
+        "refine_tolerance_tags": refine_tolerance_tags,
+        "refine_max_steps": refine_max_steps,
     }
     if mode == "prune":
         # Optional gateway restart command (chunk K plumbing,
@@ -194,7 +267,80 @@ def validate_sweep_body(body: dict, default_gateway_url: str | None):
                 return None, "gateway_restart_cmd must be a string"
             restart_cmd = restart_cmd.strip() or None
         config["gateway_restart_cmd"] = restart_cmd
+        # Prune repair knobs (chunk S): the settle wait before a
+        # restart and the post-restart repair budget.
+        config["prune_settle_seconds"] = float(prune_settle_seconds)
+        config["prune_repair_rounds"] = prune_repair_rounds
+    # Optional gateway re-auth (chunk R, BOTH modes — the gateway
+    # client is shared): the command that re-logs-in and rewrites
+    # the auth file, and the auth file's path. Blank means
+    # omitted — the server's GATEWAY_REAUTH_CMD /
+    # GATEWAY_AUTH_FILE env vars are then the defaults. Like the
+    # restart command, neither value is ever stored in the status
+    # or echoed back; the snapshot reports only the
+    # gateway_reauth_configured bool.
+    for field in ("gateway_reauth_cmd", "gateway_auth_file"):
+        value = body.get(field)
+        if value is not None:
+            if not isinstance(value, str):
+                return None, f"{field} must be a string"
+            value = value.strip() or None
+        config[field] = value
     return config, None
+
+
+def _default_soak_runner_factory(sim, **kwargs):
+    return soak_mod.SoakRunner(sim, **kwargs)
+
+
+def validate_soak_body(body: dict, default_gateway_url: str | None):
+    """Validate a POST /api/soak/start body. Returns (config, None)
+    or (None, error_message). The duration may be given as
+    ``duration_seconds`` or ``duration_minutes`` (seconds win when
+    both are present); range rules are the soak module's own
+    validate_soak_settings (not forked). Unlike a sweep, a soak
+    needs NO gateway auth — it changes nothing anywhere; the
+    gateway is only sampled, read-only, when a URL is known."""
+    if not isinstance(body, dict):
+        return None, "soak body must be a JSON object"
+
+    if "duration_seconds" in body:
+        duration = body.get("duration_seconds")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            return None, "duration_seconds must be a number"
+        duration_seconds = float(duration)
+    elif "duration_minutes" in body:
+        minutes = body.get("duration_minutes")
+        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+            return None, "duration_minutes must be a number"
+        duration_seconds = float(minutes) * 60.0
+    else:
+        duration_seconds = 7200.0  # 2h — the dashboard's default
+
+    sample = body.get("sample_seconds", 60)
+    if isinstance(sample, bool) or not isinstance(sample, (int, float)):
+        return None, "sample_seconds must be a number"
+    sample_seconds = float(sample)
+
+    try:
+        soak_mod.validate_soak_settings(duration_seconds, sample_seconds)
+    except ValueError as exc:
+        return None, str(exc)
+
+    label = body.get("label", "soak")
+    if not isinstance(label, str) or not label.strip():
+        return None, "label must be a non-empty string"
+
+    gateway_url = body.get("gateway_url") or default_gateway_url
+    if gateway_url is not None and not isinstance(gateway_url, str):
+        return None, "gateway_url must be a string"
+
+    return {
+        "duration_seconds": duration_seconds,
+        "sample_seconds": sample_seconds,
+        "label": label,
+        "gateway_url": gateway_url,
+    }, None
 
 
 def _strip_step_row(row: dict) -> dict:
@@ -218,7 +364,9 @@ class SweepControl:
     (prune mode, chunk K/M) may come from the request body or the
     server env, but it is likewise never stored in the status:
     snapshots carry only the ``gateway_restart_cmd_configured``
-    bool.
+    bool. The gateway re-auth pair (chunk R, both modes) follows
+    the same rule: body fields or server env in, only the
+    ``gateway_reauth_configured`` bool out.
     """
 
     def __init__(self, server, runner_factory=None):
@@ -233,6 +381,11 @@ class SweepControl:
         # stored in the status — it can embed host details — only
         # this bool is ever exposed (see snapshot()).
         self._restart_cmd_configured = False
+        # Whether the current/last run had a usable gateway
+        # re-auth pair (command AND auth file, body fields or
+        # server env). Neither value is stored — bool only, like
+        # the restart command above.
+        self._reauth_configured = False
 
     @staticmethod
     def _idle_status() -> dict:
@@ -257,6 +410,14 @@ class SweepControl:
     def restart_cmd_configured() -> bool:
         return bool(os.environ.get("GATEWAY_RESTART_CMD"))
 
+    @staticmethod
+    def reauth_configured() -> bool:
+        # Usable only as a pair: the command performs the
+        # re-login, the file is where it leaves the credentials.
+        return bool(os.environ.get("GATEWAY_REAUTH_CMD")) and bool(
+            os.environ.get("GATEWAY_AUTH_FILE")
+        )
+
     def is_running(self) -> bool:
         with self._lock:
             return self._status["state"] == "running"
@@ -265,6 +426,7 @@ class SweepControl:
         with self._lock:
             status = copy.deepcopy(self._status)
             run_configured = self._restart_cmd_configured
+            run_reauth = self._reauth_configured
         return {
             "available": True,
             "auth_configured": self.auth_configured(),
@@ -274,6 +436,13 @@ class SweepControl:
             # exposed here.
             "gateway_restart_cmd_configured": (
                 self.restart_cmd_configured() or run_configured
+            ),
+            # Gateway re-auth (chunk R) is usable when the pair
+            # (command + auth file) is available from the server
+            # env or the current/last run supplied the missing
+            # half. Neither value is ever exposed here.
+            "gateway_reauth_configured": (
+                self.reauth_configured() or run_reauth
             ),
             **status,
         }
@@ -288,11 +457,23 @@ class SweepControl:
             self._restart_cmd_configured = bool(
                 config.get("gateway_restart_cmd")
             ) or self.restart_cmd_configured()
+            # The run's effective re-auth pair: each half may come
+            # from the body or fall back to the server env; usable
+            # only when both halves resolve.
+            self._reauth_configured = bool(
+                (config.get("gateway_reauth_cmd")
+                 or os.environ.get("GATEWAY_REAUTH_CMD"))
+                and (config.get("gateway_auth_file")
+                     or os.environ.get("GATEWAY_AUTH_FILE"))
+            )
             # The status copy of the config omits the restart
-            # command: snapshots must never echo it back.
+            # command and the re-auth pair: snapshots must never
+            # echo them back.
             display_config = {
                 k: v for k, v in config.items()
-                if k != "gateway_restart_cmd"
+                if k not in ("gateway_restart_cmd",
+                             "gateway_reauth_cmd",
+                             "gateway_auth_file")
             }
             self._status = {
                 "state": "running",
@@ -359,6 +540,20 @@ class SweepControl:
                 threshold=config["threshold"],
                 label=config["label"],
                 mode=config.get("mode", "gate"),
+                refine=config.get("refine", True),
+                refine_tolerance_tags=config.get(
+                    "refine_tolerance_tags", 5000
+                ),
+                refine_max_steps=config.get("refine_max_steps", 4),
+                # Prune repair (chunk S, prune mode only): the
+                # settle wait before a restart and the repair
+                # budget. Defaults mirror the CLI.
+                prune_settle_seconds=config.get(
+                    "prune_settle_seconds", 30
+                ),
+                prune_repair_rounds=config.get(
+                    "prune_repair_rounds", 2
+                ),
                 env=os.environ,
                 # Prune mode's restart command: the run's own field
                 # wins; the server env (GATEWAY_RESTART_CMD) is the
@@ -368,6 +563,19 @@ class SweepControl:
                 gateway_restart_cmd=(
                     config.get("gateway_restart_cmd")
                     or os.environ.get("GATEWAY_RESTART_CMD")
+                    or None
+                ),
+                # Gateway re-auth (chunk R, both modes): the run's
+                # fields win; the server env is the default. The
+                # runner also falls back to the env itself.
+                gateway_reauth_cmd=(
+                    config.get("gateway_reauth_cmd")
+                    or os.environ.get("GATEWAY_REAUTH_CMD")
+                    or None
+                ),
+                gateway_auth_file=(
+                    config.get("gateway_auth_file")
+                    or os.environ.get("GATEWAY_AUTH_FILE")
                     or None
                 ),
                 stop_event=stop_event,
@@ -441,6 +649,194 @@ class SweepControl:
 
 
 # ---------------------------------------------------------------------------
+# Dashboard-driven endurance soaks (chunk Q)
+#
+# The soak runner only ever READS this server (GET /api/status,
+# POST /api/stats/reset, GET /api/stats through its own HTTP API),
+# so — exactly like the sweep — the background thread cannot
+# deadlock against the handler thread that started it
+# (ThreadingHTTPServer: one thread per request). No gateway auth
+# is involved: a soak changes nothing, and the gateway is only
+# sampled read-only.
+# ---------------------------------------------------------------------------
+
+
+class SoakControl:
+    """Status store + background-thread driver for dashboard soaks.
+
+    One soak at a time. The runner is built by ``runner_factory``
+    (tests inject a fake); it runs in a daemon thread and feeds
+    this store through the runner's progress callback. Window
+    rows are small (no embedded payloads), so the status carries
+    them whole."""
+
+    def __init__(self, server, runner_factory=None):
+        self._server = server
+        self._factory = runner_factory or _default_soak_runner_factory
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop_event: threading.Event | None = None
+        self._status = self._idle_status()
+        self._started_mono: float | None = None
+        self._finished_mono: float | None = None
+
+    @staticmethod
+    def _idle_status() -> dict:
+        return {
+            "state": "idle",
+            "config": None,
+            "elapsed_s": 0.0,
+            "windows_so_far": 0,
+            "windows": [],
+            "latest_window": None,
+            "drift_pct_per_hour": None,
+            "verdict": None,
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+        }
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._status["state"] == "running"
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            status = copy.deepcopy(self._status)
+            started = self._started_mono
+            finished = self._finished_mono
+        if started is not None:
+            end = finished if finished is not None else time.monotonic()
+            status["elapsed_s"] = round(max(end - started, 0.0), 1)
+        windows = status["windows"]
+        status["windows_so_far"] = len(windows)
+        status["latest_window"] = windows[-1] if windows else None
+        # Live drift estimate once there are enough windows to
+        # fit a slope to — the same pure analysis the final
+        # report uses.
+        if len(windows) >= 3:
+            status["drift_pct_per_hour"] = soak_mod.analyze_windows(
+                windows
+            )["throughput_drift_pct_per_hour"]
+        else:
+            status["drift_pct_per_hour"] = None
+        return {"available": True, **status}
+
+    def start(self, config: dict):
+        """Launch the soak. Returns (True, snapshot) or
+        (False, error_message) when one is already running."""
+        with self._lock:
+            if self._status["state"] == "running":
+                return False, "a soak is already running"
+            self._stop_event = threading.Event()
+            self._status = {
+                "state": "running",
+                "config": copy.deepcopy(config),
+                "elapsed_s": 0.0,
+                "windows_so_far": 0,
+                "windows": [],
+                "latest_window": None,
+                "drift_pct_per_hour": None,
+                "verdict": None,
+                "error": None,
+                "started_at": _utc_now(),
+                "finished_at": None,
+            }
+            self._started_mono = time.monotonic()
+            self._finished_mono = None
+            stop_event = self._stop_event
+        thread = threading.Thread(
+            target=self._run_thread,
+            args=(config, stop_event),
+            name="modbus-stress-soak",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return True, self.snapshot()
+
+    def stop(self):
+        """Request a graceful stop. Returns (True, snapshot) or
+        (False, error_message) when nothing is running."""
+        with self._lock:
+            if self._status["state"] != "running" or self._stop_event is None:
+                return False, "no soak is running"
+            self._stop_event.set()
+        return True, self.snapshot()
+
+    def shutdown(self) -> None:
+        """Server close: ask any running soak to stop and give its
+        thread a brief chance to wind down (it is a daemon thread,
+        so a slow window can never hang shutdown)."""
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout=5)
+
+    # -- background thread -----------------------------------------------------
+    def _run_thread(self, config: dict, stop_event: threading.Event):
+        server = self._server
+        try:
+            sim_client = sweep_mod.HttpClient(server.self_url)
+            runner = self._factory(
+                sim_client,
+                sim_url=server.self_url,
+                gateway_url=config["gateway_url"],
+                duration_seconds=config["duration_seconds"],
+                sample_seconds=config["sample_seconds"],
+                label=config["label"],
+                stop_event=stop_event,
+                progress=self._on_progress,
+                log=lambda *args: None,
+            )
+            soak, _ok = runner.run()
+        except Exception as exc:  # runner construction / unexpected failure
+            self._finish_error(exc)
+            return
+        save_error = None
+        try:
+            soak_mod.save_soak(soak, server.reports_dir)
+        except Exception as exc:
+            save_error = f"soak finished but saving its report failed: {exc}"
+        self._finish(soak, save_error)
+
+    def _on_progress(self, snap: dict) -> None:
+        event = snap.get("event")
+        with self._lock:
+            if event == "window_completed":
+                row = snap.get("window")
+                if isinstance(row, dict):
+                    self._status["windows"].append(copy.deepcopy(row))
+
+    def _finish(self, soak: dict, save_error: str | None = None) -> None:
+        state = soak.get("state") or "failed"
+        if state not in ("completed", "stopped", "failed"):
+            state = "failed"
+        error = soak.get("error")
+        if save_error:
+            error = f"{error} ({save_error})" if error else save_error
+        summary = soak.get("summary") or {}
+        with self._lock:
+            # The finished soak dict is authoritative for the rows
+            # (a runner that skips progress events still lands them).
+            self._status["windows"] = copy.deepcopy(soak.get("windows") or [])
+            self._status["state"] = state
+            self._status["verdict"] = summary.get("verdict")
+            self._status["error"] = error
+            self._status["finished_at"] = _utc_now()
+            self._finished_mono = time.monotonic()
+
+    def _finish_error(self, exc: Exception) -> None:
+        with self._lock:
+            self._status["state"] = "failed"
+            self._status["error"] = f"{type(exc).__name__}: {exc}"
+            self._status["finished_at"] = _utc_now()
+            self._finished_mono = time.monotonic()
+
+
+# ---------------------------------------------------------------------------
 # Dashboard (single self-contained page; __TOKENS__ filled at render time)
 # ---------------------------------------------------------------------------
 
@@ -468,6 +864,15 @@ _DASHBOARD = """<!DOCTYPE html>
   th:first-child, td:first-child { text-align: left; }
   .muted { color: #5a6b7c; } #msg { min-height: 1.2em; }
   a.dl { margin-right: 1rem; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch .slider { display: inline-block; width: 2.4rem; height: 1.3rem;
+    border-radius: 1rem; background: #9db4c8; vertical-align: middle;
+    margin-left: .5rem; position: relative; cursor: pointer; }
+  .switch .slider::before { content: ""; position: absolute; width: 1rem;
+    height: 1rem; border-radius: 50%; background: #fff; top: .15rem;
+    left: .15rem; transition: left .15s; }
+  .switch input:checked + .slider { background: #b3261e; }
+  .switch input:checked + .slider::before { left: 1.25rem; }
 </style>
 </head>
 <body>
@@ -503,6 +908,62 @@ Status: <strong id="runstate">?</strong></p>
   </table>
 </div>
 
+<div class="card">
+  <h2>Fault injection</h2>
+  <p class="muted">Make a device misbehave on purpose and watch how the
+  gateway degrades and recovers. Configure the fault, then flip the
+  switch on — flipping it off clears it. The switch follows the
+  server's real state (polled with the stats refresh), so a fault set
+  through the API shows up here, and a blackout flips itself off when
+  it expires. Settings are locked while a fault is on: switch it off
+  to change them.</p>
+  <form id="faultform">
+    <label>Device <select id="fault_device">
+      <option value="all">All devices</option>
+    </select></label><br>
+    <label>Fault <select id="fault_type" class="fparam">
+      <option value="latency">Latency — slow responses</option>
+      <option value="exception">Exception — Modbus error replies</option>
+      <option value="no_response">No response — requests hang</option>
+      <option value="drop">Drop — connection closed</option>
+      <option value="malformed">Malformed — corrupt replies</option>
+      <option value="blackout">Blackout — dead for a while, then back</option>
+    </select></label><br>
+    <div class="fgroup" data-types="latency">
+      <label>Delay (ms) <input type="number" id="fault_delay_ms" class="fparam" min="0" step="any" value="300"></label><br>
+      <label>Jitter ±(ms) <input type="number" id="fault_jitter_ms" class="fparam" min="0" step="any" value="0"></label><br>
+    </div>
+    <div class="fgroup" data-types="exception">
+      <label>Exception code <input type="number" id="fault_exception_code" class="fparam" min="1" max="255" value="4"></label><br>
+    </div>
+    <div class="fgroup" data-types="exception no_response drop malformed">
+      <label>Percent of requests <input type="number" id="fault_percent" class="fparam" min="0" max="100" step="any" value="100"></label><br>
+    </div>
+    <div class="fgroup" data-types="malformed">
+      <label>Variant <select id="fault_variant" class="fparam">
+        <option value="bad_txid">Wrong transaction id</option>
+        <option value="truncated">Truncated frame, then close</option>
+        <option value="garbage">Garbage bytes</option>
+        <option value="bad_length">Wrong length field (+5)</option>
+      </select></label><br>
+    </div>
+    <div class="fgroup" data-types="blackout">
+      <label>Duration (s) <input type="number" id="fault_duration_s" class="fparam" min="0" step="any" value="30"></label><br>
+    </div>
+    <p>
+      <label class="switch">Fault active
+        <input type="checkbox" id="fault_toggle">
+        <span class="slider"></span>
+      </label>
+      <span id="faultmsg" class="muted"></span>
+    </p>
+  </form>
+  <table>
+    <thead><tr><th>Scope</th><th>Active fault</th><th>On</th></tr></thead>
+    <tbody id="faultrows"></tbody>
+  </table>
+</div>
+
 __GATEWAY_CARD__
 <div class="card">
   <h2>Capacity sweep</h2>
@@ -535,6 +996,10 @@ __GATEWAY_CARD__
     <label>Threshold (%) <input type="number" id="sweep_threshold" min="1" max="100" step="any" value="95"></label><br>
     <label>Step duration (s) <input type="number" id="sweep_step_duration" min="1" step="any" value="30"></label><br>
     <label>Settle (s) <input type="number" id="sweep_settle" min="0" step="any" value="20"></label><br>
+    <label>Refine the knee <input type="checkbox" id="sweep_refine" checked></label>
+    <span class="muted">After the ladder, bisect the pass/fail bracket
+    with extra steps to pin the knee down (docs/SETUP.md §7).</span><br>
+    <label>Refine tolerance (tags) <input type="number" id="sweep_refine_tolerance" min="0" step="1" value="5000"></label><br>
     <label>Label <input type="text" id="sweep_label" value="sweep"></label><br>
     <label>Gateway URL <input type="text" id="sweep_gateway_url" placeholder="blank = server default"></label><br>
     <div id="sweep_restart_row" style="display:none">
@@ -544,6 +1009,7 @@ __GATEWAY_CARD__
       imports alone do not stop the gateway polling already-running
       disabled tags (docs/SETUP.md §7). Leave blank to use the server's
       GATEWAY_RESTART_CMD when set.</p>
+      <p class="muted" id="sweep_reauth_hint"></p>
     </div>
     <p>
       <button type="submit" id="btn-sweep-start">Start sweep</button>
@@ -555,6 +1021,36 @@ __GATEWAY_CARD__
     <thead><tr><th>Tags</th><th>Values read/s</th><th>Efficiency</th>
     <th>Effective interval (ms)</th><th>Errors</th><th>Status</th></tr></thead>
     <tbody id="sweeprows"></tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>Endurance soak</h2>
+  <p class="muted">Hold the simulator's <b>current</b> configuration —
+  a stable tag count and device count — for a long time and watch
+  for drift: throughput decay, error growth, gateway memory creep
+  (docs/SETUP.md §9). Unlike the sweep, a soak changes nothing: it
+  never reconfigures the simulator or the gateway, it only records
+  one stats window after another and samples the gateway read-only.
+  Set the devices/tags up first (a sweep's leave-state works well);
+  if nothing is polling, the soak aborts on its first window and
+  says so. The finished run lands in Benchmark reports below with
+  its verdict.</p>
+  <form id="soakform">
+    <label>Duration (minutes) <input type="number" id="soak_duration_min" min="1" step="any" value="120"></label><br>
+    <label>Sample window (s) <input type="number" id="soak_sample" min="1" max="3600" step="any" value="60"></label><br>
+    <label>Label <input type="text" id="soak_label" value="soak"></label><br>
+    <label>Gateway URL <input type="text" id="soak_gateway_url" placeholder="blank = server default"></label><br>
+    <p>
+      <button type="submit" id="btn-soak-start">Start soak</button>
+      <button type="button" id="btn-soak-stop" class="stop">Stop soak</button>
+    </p>
+    <p id="soakstatus" class="muted">idle</p>
+  </form>
+  <table>
+    <thead><tr><th>Window</th><th>Elapsed (s)</th><th>Values read/s</th>
+    <th>Efficiency</th><th>Errors</th><th>Gateway RSS</th></tr></thead>
+    <tbody id="soakrows"></tbody>
   </table>
 </div>
 
@@ -615,6 +1111,7 @@ function fmt(n) { return (n === null || n === undefined) ? '—' : n; }
 function esc(s) { return String(s === null || s === undefined ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 function num(n, digits) { return (n === null || n === undefined) ? '—' : Number(n).toFixed(digits); }
+let openReportId = null;
 async function loadReports() {
   try {
     const d = await api('GET', '/api/reports');
@@ -630,12 +1127,31 @@ async function loadReports() {
       '</td><td>' + num(r.poll_efficiency_pct, 2) + '%</td><td>' +
       num(r.error_rate_pct, 3) + '</td>' +
       '<td><button type="button" class="neutral" data-report="' + esc(r.id) +
-      '">View</button></td></tr>').join('');
+      '">View</button> <button type="button" class="neutral" data-delete-report="' +
+      esc(r.id) + '">Delete</button></td></tr>').join('');
     for (const btn of rows.querySelectorAll('button[data-report]'))
       btn.addEventListener('click', () => viewReport(btn.dataset.report));
+    for (const btn of rows.querySelectorAll('button[data-delete-report]'))
+      btn.addEventListener('click', () => deleteReport(btn.dataset.deleteReport));
   } catch (e) { /* transient; Refresh button retries */ }
 }
+async function deleteReport(id) {
+  if (!confirm('Delete report ' + id + '? This removes its JSON and Markdown files.'))
+    return;
+  try {
+    await api('DELETE', '/api/reports/' + encodeURIComponent(id));
+    if (openReportId === id) {
+      openReportId = null;
+      document.getElementById('reportdetail').innerHTML = '';
+    }
+    loadReports();
+  } catch (err) {
+    document.getElementById('reportdetail').innerHTML =
+      '<p class="muted">Error: ' + esc(err.message) + '</p>';
+  }
+}
 async function viewReport(id) {
+  openReportId = id;
   const box = document.getElementById('reportdetail');
   try {
     const r = await api('GET', '/api/reports/' + encodeURIComponent(id));
@@ -724,6 +1240,17 @@ function renderSweep(d) {
     d.gateway_restart_cmd_configured
       ? 'configured on server — leave blank to use it'
       : 'optional — e.g. docker restart ignition-gateway';
+  // Gateway re-auth (chunk R): a restart can cost the sweep its
+  // gateway session (HTTP 401) — say whether the server can
+  // recover from that on its own.
+  document.getElementById('sweep_reauth_hint').textContent =
+    d.gateway_reauth_configured
+      ? 'Gateway re-auth is configured on the server: if a restart '
+        + 'costs the sweep its gateway session (HTTP 401), it '
+        + 're-authenticates once and retries the failed call.'
+      : 'Gateway re-auth is NOT configured on the server '
+        + '(GATEWAY_REAUTH_CMD + GATEWAY_AUTH_FILE): a gateway '
+        + 'session lost to a restart will fail the step.';
   document.getElementById('btn-sweep-start').disabled =
     !d.auth_configured || d.state === 'running';
   document.getElementById('btn-sweep-stop').disabled = d.state !== 'running';
@@ -734,13 +1261,18 @@ function renderSweep(d) {
   if (d.headline && d.headline.statement) line += ' · ' + d.headline.statement;
   if (d.error) line += ' · error: ' + d.error;
   document.getElementById('sweepstatus').textContent = line;
-  document.getElementById('sweeprows').innerHTML = (d.steps || []).map(r =>
+  // Display sorted by tag total (a copy — the snapshot itself
+  // stays in execution order, refinement steps last); refined
+  // rows are marked "(refine)".
+  const stepRows = (d.steps || []).slice()
+    .sort((a, b) => a.total_tags - b.total_tags);
+  document.getElementById('sweeprows').innerHTML = stepRows.map(r =>
     '<tr><td>' + fmt(r.total_tags) + '</td><td>' +
     num(r.values_read_per_sec, 1) + '</td><td>' +
     (r.poll_efficiency_pct === null || r.poll_efficiency_pct === undefined
       ? '—' : num(r.poll_efficiency_pct, 2) + '%') + '</td><td>' +
     num(r.effective_update_interval_ms, 1) + '</td><td>' + fmt(r.errors) +
-    '</td><td>' + esc(r.status) +
+    '</td><td>' + esc(r.status) + (r.refined ? ' (refine)' : '') +
     (r.failure_reason ? ': ' + esc(r.failure_reason) : '') +
     '</td></tr>').join('');
 }
@@ -773,6 +1305,8 @@ document.getElementById('sweepform').addEventListener('submit', async (e) => {
     threshold: parseFloat(document.getElementById('sweep_threshold').value),
     step_duration: parseFloat(document.getElementById('sweep_step_duration').value),
     settle_seconds: parseFloat(document.getElementById('sweep_settle').value),
+    refine: document.getElementById('sweep_refine').checked,
+    refine_tolerance_tags: parseInt(document.getElementById('sweep_refine_tolerance').value, 10),
     label: document.getElementById('sweep_label').value,
   };
   if (gwUrl) body.gateway_url = gwUrl;
@@ -795,6 +1329,201 @@ document.getElementById('btn-sweep-stop').addEventListener('click', async () => 
   }
 });
 refreshSweep().then(state => { if (state === 'running') sweepEnsurePolling(); });
+// -- Endurance soak ------------------------------------------------------
+let soakTimer = null;
+function renderSoak(d) {
+  document.getElementById('btn-soak-start').disabled = d.state === 'running';
+  document.getElementById('btn-soak-stop').disabled = d.state !== 'running';
+  let line = 'State: ' + d.state;
+  if (d.config) line += ' · ' + fmt(d.windows_so_far) + ' window(s), ' +
+    num(d.elapsed_s, 0) + 's elapsed';
+  const latest = d.latest_window;
+  if (latest) line += ' · latest ' + num(latest.values_read_per_sec, 1) +
+    ' values/s';
+  if (d.drift_pct_per_hour !== null && d.drift_pct_per_hour !== undefined)
+    line += ' · drift ' + num(d.drift_pct_per_hour, 2) + '%/hour';
+  if (d.verdict) line += ' · verdict: ' + d.verdict;
+  if (d.error) line += ' · error: ' + d.error;
+  document.getElementById('soakstatus').textContent = line;
+  document.getElementById('soakrows').innerHTML =
+    (d.windows || []).map(w =>
+      '<tr><td>' + fmt((w.index || 0) + 1) + '</td><td>' +
+      num(w.t_offset_s, 0) + '</td><td>' +
+      num(w.values_read_per_sec, 1) + '</td><td>' +
+      (w.poll_efficiency_pct === null || w.poll_efficiency_pct === undefined
+        ? '—' : num(w.poll_efficiency_pct, 2) + '%') + '</td><td>' +
+      fmt(w.errors) + '</td><td>' + fmtBytes(w.gateway_rss_bytes) +
+      '</td></tr>').join('');
+}
+async function refreshSoak() {
+  try {
+    const d = await api('GET', '/api/soak');
+    renderSoak(d);
+    return d.state;
+  } catch (e) { return null; }
+}
+function soakEnsurePolling() {
+  if (soakTimer !== null) return;
+  soakTimer = setInterval(async () => {
+    const state = await refreshSoak();
+    if (state !== 'running' && soakTimer !== null) {
+      clearInterval(soakTimer);
+      soakTimer = null;
+      loadReports();  // the finished soak's files land in the store
+    }
+  }, 2000);
+}
+document.getElementById('soakform').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const gwUrl = document.getElementById('soak_gateway_url').value.trim();
+  const body = {
+    duration_minutes: parseFloat(document.getElementById('soak_duration_min').value),
+    sample_seconds: parseFloat(document.getElementById('soak_sample').value),
+    label: document.getElementById('soak_label').value,
+  };
+  if (gwUrl) body.gateway_url = gwUrl;
+  try {
+    renderSoak(await api('POST', '/api/soak/start', body));
+    soakEnsurePolling();
+  } catch (err) {
+    document.getElementById('soakstatus').textContent = 'Error: ' + err.message;
+  }
+});
+document.getElementById('btn-soak-stop').addEventListener('click', async () => {
+  try { renderSoak(await api('POST', '/api/soak/stop')); }
+  catch (err) {
+    document.getElementById('soakstatus').textContent = 'Error: ' + err.message;
+  }
+});
+refreshSoak().then(state => { if (state === 'running') soakEnsurePolling(); });
+// -- Fault injection ---------------------------------------------------
+// The toggle is a view of the server's state, never local click state:
+// every refresh re-reads GET /api/faults and re-checks (or unchecks)
+// the switch for the selected scope, so API-set faults appear here
+// and an expired blackout flips its own switch off.
+let faultState = {devices: {}, all: null};
+let faultDevices = [];
+function faultDescribe(f) {
+  if (!f) return 'none';
+  if (f.type === 'latency')
+    return 'latency ' + f.delay_ms + ' ms' + (f.jitter_ms ? ' ±' + f.jitter_ms + ' ms' : '');
+  if (f.type === 'exception')
+    return 'exception code ' + f.exception_code + ', ' + f.percent + '% of requests';
+  if (f.type === 'no_response') return 'no response, ' + f.percent + '% of requests';
+  if (f.type === 'drop') return 'drop connection, ' + f.percent + '% of requests';
+  if (f.type === 'malformed')
+    return 'malformed (' + f.variant + '), ' + f.percent + '% of requests';
+  if (f.type === 'blackout')
+    return 'blackout ' + f.duration_s + ' s' +
+      (f.seconds_remaining !== undefined && f.seconds_remaining !== null
+        ? ' (' + f.seconds_remaining + ' s left)' : '');
+  return String(f.type);
+}
+function faultScope() { return document.getElementById('fault_device').value; }
+function faultForScope(scope) {
+  return scope === 'all' ? faultState.all : (faultState.devices[scope] || null);
+}
+function faultTypeChanged() {
+  const type = document.getElementById('fault_type').value;
+  for (const g of document.querySelectorAll('.fgroup'))
+    g.style.display = g.dataset.types.split(' ').includes(type) ? '' : 'none';
+}
+document.getElementById('fault_type').addEventListener('change', faultTypeChanged);
+function faultFillForm(f) {
+  document.getElementById('fault_type').value = f.type;
+  if (f.type === 'latency') {
+    document.getElementById('fault_delay_ms').value = f.delay_ms;
+    document.getElementById('fault_jitter_ms').value = f.jitter_ms;
+  }
+  if (f.type === 'exception')
+    document.getElementById('fault_exception_code').value = f.exception_code;
+  if (f.percent !== undefined)
+    document.getElementById('fault_percent').value = f.percent;
+  if (f.type === 'malformed')
+    document.getElementById('fault_variant').value = f.variant;
+  if (f.type === 'blackout')
+    document.getElementById('fault_duration_s').value = f.duration_s;
+  faultTypeChanged();
+}
+function faultSyncForm() {
+  const f = faultForScope(faultScope());
+  const toggle = document.getElementById('fault_toggle');
+  toggle.checked = !!f;
+  if (f) faultFillForm(f);
+  // Settings lock while a fault is on for the selected scope:
+  // flip the switch off to change them.
+  for (const el of document.querySelectorAll('#faultform .fparam'))
+    el.disabled = !!f;
+  faultTypeChanged();
+  renderFaultRows();
+}
+function renderFaultRows() {
+  const entries = [];
+  if (faultState.all) entries.push(['all', 'All devices', faultState.all]);
+  for (const name of Object.keys(faultState.devices || {}))
+    if (faultState.devices[name]) entries.push([name, name, faultState.devices[name]]);
+  const rows = document.getElementById('faultrows');
+  if (!entries.length) {
+    rows.innerHTML = '<tr><td colspan="3" class="muted">No faults active.</td></tr>';
+    return;
+  }
+  rows.innerHTML = entries.map(([scope, label, f]) =>
+    '<tr><td>' + esc(label) + '</td><td>' + esc(faultDescribe(f)) + '</td>' +
+    '<td><input type="checkbox" class="fault-row-toggle" data-scope="' +
+    esc(scope) + '" checked></td></tr>').join('');
+  for (const box of rows.querySelectorAll('.fault-row-toggle'))
+    box.addEventListener('change', async () => {
+      if (!box.checked) await faultPost(box.dataset.scope, null);
+    });
+}
+function faultFromForm() {
+  const type = document.getElementById('fault_type').value;
+  const num = (id) => parseFloat(document.getElementById(id).value);
+  if (type === 'latency')
+    return {type, delay_ms: num('fault_delay_ms'), jitter_ms: num('fault_jitter_ms')};
+  if (type === 'exception')
+    return {type,
+            exception_code: parseInt(document.getElementById('fault_exception_code').value, 10),
+            percent: num('fault_percent')};
+  if (type === 'no_response' || type === 'drop')
+    return {type, percent: num('fault_percent')};
+  if (type === 'malformed')
+    return {type, variant: document.getElementById('fault_variant').value,
+            percent: num('fault_percent')};
+  return {type, duration_s: num('fault_duration_s')};
+}
+async function faultPost(scope, fault) {
+  const msgEl = document.getElementById('faultmsg');
+  try {
+    faultState = await api('POST', '/api/faults', {device: scope, fault});
+    msgEl.textContent = fault ? 'Fault on: ' + scope : 'Fault cleared: ' + scope;
+  } catch (err) {
+    msgEl.textContent = 'Error: ' + err.message;
+  }
+  faultSyncForm();
+}
+document.getElementById('fault_toggle').addEventListener('change', async (e) => {
+  await faultPost(faultScope(), e.target.checked ? faultFromForm() : null);
+});
+document.getElementById('fault_device').addEventListener('change', faultSyncForm);
+async function refreshFaults() {
+  try {
+    faultState = await api('GET', '/api/faults');
+    // Keep the device select in step with the configured devices.
+    const st = await api('GET', '/api/status');
+    const names = (st.devices || []).map(d => d.name);
+    if (names.join() !== faultDevices.join()) {
+      faultDevices = names;
+      const sel = document.getElementById('fault_device');
+      const current = sel.value;
+      sel.innerHTML = '<option value="all">All devices</option>' +
+        names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
+      if (current === 'all' || names.includes(current)) sel.value = current;
+    }
+    faultSyncForm();
+  } catch (e) { /* transient; next poll retries */ }
+}
+faultTypeChanged();
 function fmtBytes(n) {
   if (n === null || n === undefined) return '—';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -822,6 +1551,7 @@ async function refreshGateway() {
 }
 async function refresh() {
   refreshGateway();
+  refreshFaults();
   try {
     const s = await api('GET', '/api/stats');
     const t = s.totals;
@@ -884,7 +1614,7 @@ class WebHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, sim, loop_runner, reports_dir=None,
                  gateway_url=None, gateway_process="ignition",
                  gateway_pid=None, gateway_sampler=None, gateway_conf=None,
-                 sweep_runner_factory=None):
+                 sweep_runner_factory=None, soak_runner_factory=None):
         """loop_runner: object with run(coro, timeout=None) -> result,
         e.g. app.LoopThread; or an asyncio loop (run_coroutine_threadsafe
         is used); or None (a private LoopThread is created lazily).
@@ -902,7 +1632,11 @@ class WebHTTPServer(ThreadingHTTPServer):
         the default target for dashboard-launched sweeps.
 
         sweep_runner_factory: builds the SweepRunner for dashboard
-        sweeps (tests inject a fake); defaults to the real runner."""
+        sweeps (tests inject a fake); defaults to the real runner.
+
+        soak_runner_factory: builds the SoakRunner for dashboard
+        endurance soaks (tests inject a fake); defaults to the
+        real runner."""
         self.sim = sim
         self.loop_runner = loop_runner
         self.reports_dir = Path(reports_dir) if reports_dir else Path("reports")
@@ -916,6 +1650,9 @@ class WebHTTPServer(ThreadingHTTPServer):
         self.self_url = f"http://127.0.0.1:{self.server_address[1]}"
         self.sweep_control = SweepControl(
             self, runner_factory=sweep_runner_factory
+        )
+        self.soak_control = SoakControl(
+            self, runner_factory=soak_runner_factory
         )
         self.gateway_sampler = gateway_sampler
         if self.gateway_sampler is None and gateway_url:
@@ -931,6 +1668,11 @@ class WebHTTPServer(ThreadingHTTPServer):
         if getattr(self, "sweep_control", None) is not None:
             try:
                 self.sweep_control.shutdown()
+            except Exception:
+                pass
+        if getattr(self, "soak_control", None) is not None:
+            try:
+                self.soak_control.shutdown()
             except Exception:
                 pass
         if getattr(self, "gateway_sampler", None) is not None:
@@ -1009,9 +1751,28 @@ class WebHTTPServer(ThreadingHTTPServer):
         if report is None:
             return None
         try:
+            kind = report.get("kind")
+            if kind == "endurance-soak":
+                return soak_mod.render_soak_markdown(report)
+            if kind == "capacity-sweep":
+                return sweep_mod.render_sweep_markdown(report)
             return report_mod.render_markdown(report)
         except (KeyError, TypeError):
             return None
+
+    def delete_report(self, report_id: str) -> bool:
+        """Remove a stored report's <id>.json + <id>.md files (either
+        half may exist alone). True when at least one file was removed.
+        The caller validates the id with _valid_report_id first, so the
+        paths built here can never leave the reports directory."""
+        removed = False
+        for suffix in (".json", ".md"):
+            try:
+                (self.reports_dir / f"{report_id}{suffix}").unlink()
+                removed = True
+            except OSError:
+                pass
+        return removed
 
     def save_report(self, report: dict) -> dict:
         """Store a report dict as <stem>.json + <stem>.md; return its summary."""
@@ -1073,6 +1834,28 @@ class WebHTTPServer(ThreadingHTTPServer):
             for p in self.current_plans()
         ]
 
+    # -- fault injection ---------------------------------------------------
+    def _fault_registry(self):
+        return getattr(self.sim, "faults", None)
+
+    def faults_dict(self) -> dict:
+        """GET /api/faults shape: each device's own fault slot plus the
+        ``all`` slot. Simulators without a registry report no faults."""
+        names = [p.name for p in self.current_plans()]
+        registry = self._fault_registry()
+        if registry is None or not hasattr(registry, "snapshot"):
+            return {"devices": {name: None for name in names}, "all": None}
+        return registry.snapshot(names)
+
+    def faults_summary(self) -> dict:
+        """Compact *effective* fault view for /api/status and reports:
+        what each device will actually do, plus the ``all`` slot."""
+        names = [p.name for p in self.current_plans()]
+        registry = self._fault_registry()
+        if registry is None or not hasattr(registry, "effective_snapshot"):
+            return {"devices": {name: None for name in names}, "all": None}
+        return registry.effective_snapshot(names)
+
     def status_dict(self) -> dict:
         running = bool(self.sim.running)
         if running and self.sim_started_at is None:
@@ -1089,6 +1872,7 @@ class WebHTTPServer(ThreadingHTTPServer):
             "devices": [
                 {**d, "running": running} for d in self.plan_summary()
             ],
+            "faults": self.faults_summary(),
         }
 
     def stats_dict(self) -> dict:
@@ -1112,6 +1896,7 @@ class WebHTTPServer(ThreadingHTTPServer):
                 "errors": 0,
                 "values_returned": 0,
                 "values_written": 0,
+                "faults_injected": 0,
                 "latency_ms": {"avg": 0.0, "p95": 0.0, "max": 0.0},
                 "active_connections": 0,
                 "total_connections": 0,
@@ -1136,13 +1921,15 @@ class WebHTTPServer(ThreadingHTTPServer):
 def make_server(sim, server_address, loop_runner=None, reports_dir=None,
                 gateway_url=None, gateway_process="ignition", gateway_pid=None,
                 gateway_sampler=None, gateway_conf=None,
-                sweep_runner_factory=None) -> WebHTTPServer:
+                sweep_runner_factory=None,
+                soak_runner_factory=None) -> WebHTTPServer:
     """Build (but do not start) the web server for a Simulator instance."""
     return WebHTTPServer(
         server_address, sim, loop_runner, reports_dir=reports_dir,
         gateway_url=gateway_url, gateway_process=gateway_process,
         gateway_pid=gateway_pid, gateway_sampler=gateway_sampler,
         gateway_conf=gateway_conf, sweep_runner_factory=sweep_runner_factory,
+        soak_runner_factory=soak_runner_factory,
     )
 
 
@@ -1269,6 +2056,26 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._error(409, result)
                 return self._send_json(200, result)
 
+            if path == "/api/soak":
+                if method != "GET":
+                    return self._error(405, "method not allowed")
+                return self._send_json(
+                    200, self.server.soak_control.snapshot()
+                )
+
+            if path == "/api/soak/start":
+                if method != "POST":
+                    return self._error(405, "method not allowed")
+                return self._soak_start()
+
+            if path == "/api/soak/stop":
+                if method != "POST":
+                    return self._error(405, "method not allowed")
+                ok, result = self.server.soak_control.stop()
+                if not ok:
+                    return self._error(409, result)
+                return self._send_json(200, result)
+
             if path == "/api/config":
                 if method == "GET":
                     return self._get_config()
@@ -1296,6 +2103,13 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._error(405, "method not allowed")
                 return self._stats_reset()
 
+            if path == "/api/faults":
+                if method == "GET":
+                    return self._send_json(200, self.server.faults_dict())
+                if method == "POST":
+                    return self._post_faults()
+                return self._error(405, "method not allowed")
+
             if path == "/api/report":
                 if method != "GET":
                     return self._error(405, "method not allowed")
@@ -1316,9 +2130,12 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._error(405, "method not allowed")
 
             if path.startswith("/api/reports/"):
-                if method != "GET":
-                    return self._error(405, "method not allowed")
-                return self._get_stored_report(path[len("/api/reports/"):])
+                rest = path[len("/api/reports/"):]
+                if method == "GET":
+                    return self._get_stored_report(rest)
+                if method == "DELETE":
+                    return self._delete_stored_report(rest)
+                return self._error(405, "method not allowed")
 
             if path.startswith("/api/export/"):
                 if method != "GET":
@@ -1361,6 +2178,27 @@ class _Handler(BaseHTTPRequestHandler):
                 "gateway_url is required: pass it in the request body "
                 "or start the server with --gateway-url",
             )
+        ok, result = control.start(config)
+        if not ok:
+            return self._error(409, result)
+        return self._send_json(202, result)
+
+    def _soak_start(self):
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._error(400, f"invalid JSON body: {exc}")
+        if not isinstance(body, dict):
+            return self._error(400, "soak body must be a JSON object")
+        control = self.server.soak_control
+        if control.is_running():
+            return self._error(409, "a soak is already running")
+        config, err = validate_soak_body(body, self.server.gateway_url)
+        if err:
+            return self._error(400, err)
+        # No gateway-auth gate (unlike _sweep_start): a soak
+        # changes nothing on the gateway — it only samples it,
+        # read-only, when a gateway URL is known at all.
         ok, result = control.start(config)
         if not ok:
             return self._error(409, result)
@@ -1415,6 +2253,37 @@ class _Handler(BaseHTTPRequestHandler):
             return self._error(500, f"{action} failed: {exc}")
         self._send_json(200, srv.status_dict())
 
+    def _post_faults(self):
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._error(400, f"invalid JSON body: {exc}")
+        if not isinstance(body, dict):
+            return self._error(400, "fault body must be a JSON object")
+        device = body.get("device")
+        if not isinstance(device, str) or not device:
+            return self._error(400, "fault body requires a 'device' name (or 'all')")
+        names = [p.name for p in self.server.current_plans()]
+        if device != "all" and device not in names:
+            return self._error(404, f"unknown device: {device}")
+        if "fault" not in body:
+            return self._error(
+                400, "fault body requires a 'fault' object (or null to clear)"
+            )
+        raw = body["fault"]
+        registry = self.server._fault_registry()
+        if registry is None:
+            return self._error(500, "fault injection is not available on this server")
+        if raw is None:
+            registry.set_fault(device, None)
+        else:
+            try:
+                fault = validate_fault(raw)
+            except ValueError as exc:
+                return self._error(400, str(exc))
+            registry.set_fault(device, fault)
+        self._send_json(200, self.server.faults_dict())
+
     def _stats_reset(self):
         sim = self.server.sim
         if hasattr(sim, "reset_stats"):
@@ -1461,6 +2330,16 @@ class _Handler(BaseHTTPRequestHandler):
         if report is None:
             return self._error(404, f"unknown report: {report_id}")
         self._send_json(200, report)
+
+    def _delete_stored_report(self, rest: str):
+        # The id is validated exactly like the GET handlers validate
+        # it, so a traversal attempt is a plain 404 and can never name
+        # a file outside the reports directory.
+        if not _valid_report_id(rest):
+            return self._error(404, f"unknown report: {rest}")
+        if not self.server.delete_report(rest):
+            return self._error(404, f"unknown report: {rest}")
+        return self._send_json(200, {"deleted": rest})
 
     def _post_report(self):
         try:

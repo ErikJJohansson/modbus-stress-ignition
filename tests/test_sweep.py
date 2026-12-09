@@ -3,6 +3,8 @@ originally, reworked for chunk L's device gating, then chunk M's
 dual mode: the gate tests stay as the default mode, and the chunk
 K prune + gateway-restart tests are restored as mode-scoped
 classes (TestPruneMode, TestGatewayRestart, TestModeDispatch).
+Chunk P adds TestKneeRefinement (bisection of the ladder's
+pass/fail bracket, scripted per tag total).
 
 All network is faked: FakeSim and FakeGateway implement the same
 request() interface as sweep.HttpClient and record every call, so
@@ -14,12 +16,14 @@ import copy
 import http.client
 import io
 import json
+import os
 import tempfile
 import threading
 import unittest
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from modbus_stress import export as export_mod
 from modbus_stress import sweep
@@ -465,6 +469,37 @@ def climbing_stats(steps):
     return series
 
 
+def make_measure_by_tags(script):
+    """A fake benchmark.measure keyed by tag total: ``script`` maps
+    total_tags -> (efficiency, values/s). The step's total is
+    recovered from the measure label ("<label>-<tags>tags" — the
+    convention SweepRunner._measure uses). An unscripted total
+    raises KeyError, so a bisection step at an unexpected total
+    fails the test loudly instead of silently measuring. The
+    fabricated report matches make_measure's shape (demand exactly
+    4000 values/s)."""
+    calls = []
+
+    def measure(sim_url, duration, label, **kwargs):
+        tags = int(label.rsplit("-", 1)[1][:-len("tags")])
+        calls.append(tags)
+        eff, vps = script[tags]
+        return {
+            "profile": {"values_per_poll_cycle": 1000,
+                        "tag_group_rate_ms": 250},
+            "derived": {
+                "values_read_per_sec": vps,
+                "poll_efficiency_pct": eff,
+                "effective_update_interval_ms": round(250 * 100 / eff, 2),
+            },
+            "results": {"totals": {"errors": 0}},
+            "gateway_performance": {"summary": {"ping_ms_p95": 12.5}},
+        }
+
+    measure.calls = calls
+    return measure
+
+
 # ---------------------------------------------------------------------------
 # Plan parsing
 # ---------------------------------------------------------------------------
@@ -711,6 +746,483 @@ class TestStopRule(unittest.TestCase):
         self.assertEqual(report["profile"]["tag_group"], "Stress_250ms")
         self.assertIn("left at the last executed step",
                       report["leave_state"])
+
+
+# ---------------------------------------------------------------------------
+# Knee refinement (chunk P)
+# ---------------------------------------------------------------------------
+
+
+class TestKneeRefinement(unittest.TestCase):
+    """After the ladder brackets the knee, the sweep bisects inside
+    the bracket. Efficiencies are scripted per tag total
+    (make_measure_by_tags), so the bisection path is exact."""
+
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def _prune_runner(self, sim, gw, measure, **overrides):
+        overrides.setdefault("mode", "prune")
+        overrides.setdefault("gateway_restart_cmd", "fake-restart")
+        overrides.setdefault("restart_runner", make_restart_runner())
+        return make_runner(sim, gw, measure, **overrides)
+
+    # -- prune mode: the integer tag midpoint --------------------------------
+
+    def test_prune_bisects_both_directions_to_tolerance(self):
+        sim = FakeSim(stats_series=climbing_stats(6))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            100: (99, 1000),    # ladder pass
+            200: (80, 1600),    # ladder fail -> bracket (100, 200)
+            150: (85, 1400),    # fail -> F=150
+            125: (97, 1200),    # pass -> P=125
+            137: (96, 1300),    # pass -> P=137
+            143: (90, 1350),    # fail -> F=143, width 6 <= tol 10
+        })
+        snapshots = []
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=10,
+            refine_max_steps=4, progress=snapshots.append,
+        )
+        report, ok = runner.run([100, 200])
+        self.assertTrue(ok)
+        self.assertEqual(report["state"], "completed")
+        # execution order: ladder first, then the bisection
+        self.assertEqual(
+            measure.calls, [100, 200, 150, 125, 137, 143]
+        )
+        rows = report["steps"]
+        self.assertEqual(
+            [r["total_tags"] for r in rows],
+            [100, 200, 150, 125, 137, 143],
+        )
+        # ladder rows carry no refined flag; refinement rows do
+        self.assertNotIn("refined", rows[0])
+        self.assertNotIn("refined", rows[1])
+        for row in rows[2:]:
+            self.assertIs(row["refined"], True)
+        # the refinement record + the recomputed headline
+        info = report["refinement"]
+        self.assertTrue(info["ran"])
+        self.assertEqual(info["steps"], [150, 125, 137, 143])
+        self.assertEqual(info["bracket"], {
+            "passing_tags": 137, "failing_tags": 143, "width_tags": 6,
+        })
+        headline = report["headline"]
+        self.assertEqual(headline["max_sustainable_values_per_sec"], 1300)
+        self.assertEqual(headline["at_total_tags"], 137)
+        self.assertEqual(headline["knee_bracket_tags"], [137, 143])
+        self.assertEqual(
+            headline["statement"],
+            "max sustainable throughput is 1,300.00 values/s at 137 "
+            "tags; knee refined to between 137 and 143 tags (6 apart)",
+        )
+        # profile + leave-state know about refinement and the
+        # ACTUAL final step (143, not the ladder's last step 200)
+        self.assertEqual(report["profile"]["refine_tolerance_tags"], 10)
+        self.assertIn("(143 tags)", report["leave_state"])
+        # progress: refinement steps are flagged in their snapshots
+        refined_starts = [
+            s for s in snapshots
+            if s["event"] == "step_started" and s.get("refined")
+        ]
+        self.assertEqual(
+            [s["total_tags"] for s in refined_starts],
+            [150, 125, 137, 143],
+        )
+        # the descending refinement steps disabled tags (200->150,
+        # 150->125), so the gateway restarted exactly twice
+        self.assertEqual(
+            runner.restart_runner.calls,
+            ["fake-restart", "fake-restart"],
+        )
+
+    def test_prune_integer_midpoint_at_scale(self):
+        # The Dec 8 Mini ladder's shape scaled down (50k pass /
+        # 100k fail there): 500 pass / 1000 fail here, the
+        # midpoint 750 passes, and the next midpoint is the
+        # integer (750 + 1000) // 2 = 875 — the 87,500 of the
+        # full-size ladder. Later midpoints floor x.5 values
+        # (812.5 -> 812, 843.5 -> 843).
+        sim = FakeSim(stats_series=climbing_stats(6))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            500: (99, 2000), 1000: (80, 3200),
+            750: (97, 2900), 875: (85, 3000),
+            812: (96, 2950), 843: (90, 2980),
+        })
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=10,
+            refine_max_steps=4,
+        )
+        report, ok = runner.run([500, 1000])
+        self.assertTrue(ok)
+        self.assertEqual(
+            measure.calls, [500, 1000, 750, 875, 812, 843]
+        )
+        self.assertEqual(report["refinement"]["bracket"], {
+            "passing_tags": 812, "failing_tags": 843,
+            "width_tags": 31,
+        })
+
+    # -- gate mode: the midpoint is a whole-device count ----------------------
+
+    def test_gate_refines_in_whole_devices_fail_first(self):
+        # The Mini ladder's device shape scaled down: 20 devices
+        # at 500 tags each — 5000 tags = 10 devices pass, 10000 =
+        # 20 devices fail -> midpoint 15 devices = 7500, then
+        # (10+15)//2 = 12 devices = 6000, then 13 = 6500; the
+        # bracket (12, 13) devices is then adjacent and cannot
+        # narrow further.
+        sim = FakeSim(stats_series=climbing_stats(5))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            5000: (99, 26600), 10000: (80, 40000),
+            7500: (85, 34000), 6000: (97, 29000),
+            6500: (90, 31000),
+        })
+        runner = make_runner(sim, gw, measure, devices=20,
+                             refine_tolerance_tags=100)
+        report, ok = runner.run([5000, 10000])
+        self.assertTrue(ok)
+        self.assertEqual(
+            measure.calls, [5000, 10000, 7500, 6000, 6500]
+        )
+        rows = report["steps"]
+        # gated device counts on the refinement rows: 15, 12, 13
+        self.assertEqual(
+            [r["device_count"] for r in rows[2:]], [15, 12, 13]
+        )
+        self.assertEqual(report["refinement"]["bracket"], {
+            "passing_tags": 6000, "failing_tags": 6500,
+            "width_tags": 500,
+        })
+        headline = report["headline"]
+        self.assertEqual(headline["max_sustainable_values_per_sec"],
+                         29000)
+        self.assertEqual(headline["at_total_tags"], 6000)
+        self.assertIn(
+            "knee refined to between 6,000 and 6,500 tags "
+            "(500 apart)",
+            headline["statement"],
+        )
+        self.assertIn("(6500 tags)", report["leave_state"])
+
+    def test_gate_refines_in_whole_devices_pass_first(self):
+        # 7500 (15 devices) passes -> midpoint (15+20)//2 = 17
+        # devices = 8500 fails -> (15+17)//2 = 16 = 8000 passes;
+        # (16, 17) devices are adjacent, so refinement stops.
+        sim = FakeSim(stats_series=climbing_stats(5))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            5000: (99, 26600), 10000: (80, 40000),
+            7500: (97, 34000), 8500: (85, 38000),
+            8000: (96, 35500),
+        })
+        runner = make_runner(sim, gw, measure, devices=20,
+                             refine_tolerance_tags=100)
+        report, ok = runner.run([5000, 10000])
+        self.assertTrue(ok)
+        self.assertEqual(
+            measure.calls, [5000, 10000, 7500, 8500, 8000]
+        )
+        self.assertEqual(report["refinement"]["bracket"], {
+            "passing_tags": 8000, "failing_tags": 8500,
+            "width_tags": 500,
+        })
+        self.assertEqual(
+            report["headline"]["max_sustainable_values_per_sec"],
+            35500,
+        )
+
+    def test_gate_adjacent_devices_cannot_narrow(self):
+        # devices=2, per-device 100: the bracket (100, 200) is one
+        # device wide — the midpoint device count equals an end,
+        # so no refinement step runs even with a tiny tolerance.
+        sim = FakeSim(stats_series=climbing_stats(2))
+        gw = self._gateway()
+        measure = make_measure_by_tags({100: (99, 1000),
+                                        200: (80, 1600)})
+        runner = make_runner(sim, gw, measure, devices=2,
+                             refine_tolerance_tags=10)
+        report, ok = runner.run([100, 200])
+        self.assertTrue(ok)
+        self.assertEqual(measure.calls, [100, 200])
+        info = report["refinement"]
+        self.assertFalse(info["ran"])
+        self.assertEqual(info["steps"], [])
+        self.assertEqual(info["bracket"], {
+            "passing_tags": 100, "failing_tags": 200,
+            "width_tags": 100,
+        })
+        # headline keeps the classic (unrefined) statement
+        self.assertIn("bracketed there",
+                      report["headline"]["statement"])
+        self.assertNotIn("knee_bracket_tags", report["headline"])
+
+    # -- the downward bracket: every ladder step failed ------------------------
+
+    def test_all_fail_refines_downward_from_zero(self):
+        sim = FakeSim(stats_series=climbing_stats(6))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            1000: (50, 500),    # ladder fail
+            2000: (40, 600),    # confirming step, also fails
+            500: (45, 300),     # bracket (0, 1000): fail -> F=500
+            250: (97, 260),     # pass -> P=250
+            375: (85, 320),     # fail -> F=375
+            312: (96, 290),     # pass -> P=312, width 63 <= 100
+        })
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=100,
+            refine_max_steps=4,
+        )
+        report, ok = runner.run([1000, 2000])
+        self.assertTrue(ok)
+        self.assertEqual(
+            measure.calls, [1000, 2000, 500, 250, 375, 312]
+        )
+        self.assertEqual(report["refinement"]["steps"],
+                         [500, 250, 375, 312])
+        self.assertEqual(report["refinement"]["bracket"], {
+            "passing_tags": 312, "failing_tags": 375, "width_tags": 63,
+        })
+        headline = report["headline"]
+        self.assertEqual(headline["max_sustainable_values_per_sec"], 290)
+        self.assertEqual(headline["at_total_tags"], 312)
+        self.assertIn(
+            "knee refined to between 312 and 375 tags (63 apart)",
+            headline["statement"],
+        )
+
+    # -- stop conditions --------------------------------------------------------
+
+    def test_budget_cap_stops_refinement(self):
+        sim = FakeSim(stats_series=climbing_stats(4))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            100: (99, 1000), 200: (80, 1600),
+            150: (85, 1400), 125: (97, 1200),
+        })
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=0,
+            refine_max_steps=2,
+        )
+        report, ok = runner.run([100, 200])
+        self.assertTrue(ok)
+        # budget spent after 2 refinement steps even though the
+        # bracket (125, 150) is still 25 wide with tolerance 0
+        self.assertEqual(measure.calls, [100, 200, 150, 125])
+        self.assertEqual(report["refinement"]["steps"], [150, 125])
+
+    def test_tolerance_stops_refinement(self):
+        sim = FakeSim(stats_series=climbing_stats(3))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            100: (99, 1000), 200: (80, 1600), 150: (85, 1400),
+        })
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=60,
+            refine_max_steps=4,
+        )
+        report, ok = runner.run([100, 200])
+        self.assertTrue(ok)
+        # after 150 fails the bracket is 50 wide <= tolerance 60
+        self.assertEqual(measure.calls, [100, 200, 150])
+        self.assertEqual(report["refinement"]["bracket"], {
+            "passing_tags": 100, "failing_tags": 150, "width_tags": 50,
+        })
+
+    def test_tolerance_zero_refines_until_adjacent(self):
+        sim = FakeSim(stats_series=climbing_stats(3))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            100: (99, 1000), 103: (80, 1100), 101: (85, 1050),
+        })
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=0,
+            refine_max_steps=10,
+        )
+        report, ok = runner.run([100, 103])
+        self.assertTrue(ok)
+        # (100, 101) are adjacent: the next midpoint IS 100 == P,
+        # so refinement stops on its own, budget unspent
+        self.assertEqual(measure.calls, [100, 103, 101])
+        self.assertEqual(report["refinement"]["bracket"], {
+            "passing_tags": 100, "failing_tags": 101, "width_tags": 1,
+        })
+
+    def test_knee_not_reached_no_refinement(self):
+        sim = FakeSim(stats_series=climbing_stats(3))
+        gw = self._gateway()
+        measure = make_measure([(96, 3840), (97, 3880), (98, 3920)])
+        runner = make_runner(sim, gw, measure, devices=3)
+        report, ok = runner.run([6, 12, 18])
+        self.assertTrue(ok)
+        self.assertEqual(len(measure.calls), 3)
+        info = report["refinement"]
+        self.assertFalse(info["ran"])
+        self.assertEqual(info["steps"], [])
+        self.assertIsNone(info["bracket"])
+        self.assertIn("not reached", report["headline"]["statement"])
+
+    def test_refine_disabled_keeps_ladder_bracket(self):
+        sim = FakeSim(stats_series=climbing_stats(2))
+        gw = self._gateway()
+        measure = make_measure_by_tags({100: (99, 1000),
+                                        200: (80, 1600)})
+        runner = self._prune_runner(sim, gw, measure, refine=False)
+        report, ok = runner.run([100, 200])
+        self.assertTrue(ok)
+        self.assertEqual(measure.calls, [100, 200])
+        self.assertFalse(report["profile"]["refine"])
+        self.assertFalse(report["refinement"]["ran"])
+        statement = report["headline"]["statement"]
+        self.assertIn("bracketed there", statement)
+        self.assertNotIn("knee refined", statement)
+
+    def test_refine_max_steps_zero_disables(self):
+        sim = FakeSim(stats_series=climbing_stats(2))
+        gw = self._gateway()
+        measure = make_measure_by_tags({100: (99, 1000),
+                                        200: (80, 1600)})
+        runner = self._prune_runner(sim, gw, measure,
+                                    refine_max_steps=0)
+        report, ok = runner.run([100, 200])
+        self.assertTrue(ok)
+        self.assertEqual(measure.calls, [100, 200])
+        self.assertFalse(report["refinement"]["ran"])
+
+    def test_stop_during_refinement_is_graceful(self):
+        sim = FakeSim(stats_series=climbing_stats(3))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            100: (99, 1000), 200: (80, 1600), 150: (85, 1400),
+        })
+        stop_event = threading.Event()
+
+        def stop_after_first_refined(snapshot):
+            if (snapshot["event"] == "step_completed"
+                    and snapshot["step"].get("refined")):
+                stop_event.set()
+
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=0,
+            stop_event=stop_event, progress=stop_after_first_refined,
+        )
+        report, ok = runner.run([100, 200])
+        self.assertFalse(ok)
+        self.assertEqual(report["state"], "stopped")
+        self.assertEqual(
+            [r["total_tags"] for r in report["steps"]], [100, 200, 150]
+        )
+        self.assertIn("refinement step", report["leave_state"])
+
+    # -- validation + CLI -------------------------------------------------------
+
+    def test_runner_rejects_bad_refine_settings(self):
+        sim = FakeSim()
+        gw = self._gateway()
+        measure = make_measure([(100, 4000)])
+        with self.assertRaises(ValueError):
+            make_runner(sim, gw, measure, refine_tolerance_tags=-1)
+        with self.assertRaises(ValueError):
+            make_runner(sim, gw, measure, refine_max_steps=11)
+        with self.assertRaises(ValueError):
+            make_runner(sim, gw, measure, refine_max_steps=-1)
+        with self.assertRaises(ValueError):
+            sweep.validate_refine_settings("5000", 4)
+        with self.assertRaises(ValueError):
+            sweep.validate_refine_settings(5000, True)
+
+    def test_dry_plan_shows_refinement_settings(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--steps", "100,50", "--devices", "2", "--dry-plan",
+            ])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("refine", text)
+        self.assertIn("5,000", text)
+
+    def test_dry_plan_no_refine(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--steps", "100,50", "--devices", "2", "--dry-plan",
+                "--no-refine",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertIn("knee refinement off", out.getvalue())
+
+    def test_dry_plan_custom_refine_knobs(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sweep.main([
+                "--gateway-url", "http://gw:8088",
+                "--steps", "100,50", "--devices", "2", "--dry-plan",
+                "--refine-tolerance", "250", "--refine-max-steps", "2",
+            ])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("250", text)
+        self.assertIn("2 refinement", text)
+
+    def test_bad_refine_cli_values_exit_2(self):
+        for extra in (["--refine-tolerance", "-5"],
+                      ["--refine-max-steps", "99"],
+                      ["--refine-max-steps", "-1"]):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = sweep.main([
+                    "--gateway-url", "http://gw:8088",
+                    "--steps", "100,50", "--devices", "2",
+                    "--dry-plan", *extra,
+                ])
+            self.assertEqual(rc, 2, extra)
+            self.assertIn("refine", err.getvalue())
+
+    # -- saved files: execution order + markers ---------------------------------
+
+    def test_saved_files_carry_refinement(self):
+        sim = FakeSim(stats_series=climbing_stats(6))
+        gw = self._gateway()
+        measure = make_measure_by_tags({
+            100: (99, 1000), 200: (80, 1600), 150: (85, 1400),
+            125: (97, 1200), 137: (96, 1300), 143: (90, 1350),
+        })
+        runner = self._prune_runner(
+            sim, gw, measure, refine_tolerance_tags=10,
+            refine_max_steps=4,
+        )
+        report, ok = runner.run([100, 200])
+        self.assertTrue(ok)
+        with tempfile.TemporaryDirectory() as tmp:
+            _json_path, md_path = sweep.save_sweep(report, Path(tmp))
+            saved = json.loads(
+                Path(tmp, _json_path.name).read_text(encoding="utf-8")
+            )
+            # steps stay in execution order (refinement last)
+            self.assertEqual(
+                [r["total_tags"] for r in saved["steps"]],
+                [100, 200, 150, 125, 137, 143],
+            )
+            self.assertEqual(
+                [r.get("refined") for r in saved["steps"]],
+                [None, None, True, True, True, True],
+            )
+            self.assertTrue(saved["refinement"]["ran"])
+            md = md_path.read_text(encoding="utf-8")
+            self.assertIn("knee refined to between 137 and 143", md)
+            self.assertIn("†", md)
+            self.assertIn("Knee refinement", md)
+            self.assertIn("150 †", md)
 
 
 # ---------------------------------------------------------------------------
@@ -2341,6 +2853,1010 @@ class TestHttpClientTransport(unittest.TestCase):
         status, data = client.get("/StatusPing")
         self.assertEqual(status, 200)
         self.assertEqual(data, {"state": "RUNNING"})
+
+
+# ---------------------------------------------------------------------------
+# Gateway re-authentication (chunk R): a prune-mode gateway
+# restart can cost the sweep its gateway session — the cookie +
+# CSRF the client holds stop working and the next authenticated
+# call (observed live Dec 8: the scan trigger, right after
+# readiness passed) returns HTTP 401. With a re-auth command +
+# auth file configured, the gateway client recovers centrally:
+# run the command once (it re-logs-in and rewrites the auth
+# file), reload the credentials from the file, retry the failed
+# call once. Without the pair, a 401 fails exactly as before.
+# ---------------------------------------------------------------------------
+
+
+class StatusScriptClient:
+    """Wraps a fake client; answers scripted (status, data) for
+    the first calls matching (method, path), then delegates.
+    Script: ``{(method, path): [(status, data) | None, ...]}`` —
+    entries are consumed one per matching call, None means
+    "delegate this one". Carries a ``headers`` dict like the real
+    HttpClient, so ReauthClient's credential reload is
+    observable, and records every call it saw."""
+
+    def __init__(self, inner, script):
+        self.inner = inner
+        self.script = {key: list(value) for key, value in script.items()}
+        self.headers = {"Cookie": "old-cookie",
+                        "X-CSRF-Token": "old-csrf"}
+        self.calls = []
+
+    def request(self, method, path, body=None, params=None):
+        self.calls.append((method, path))
+        queue = self.script.get((method, path))
+        if queue:
+            outcome = queue.pop(0)
+            if outcome is not None:
+                return outcome
+        return self.inner.request(method, path, body=body, params=params)
+
+    def get(self, path, params=None):
+        return self.request("GET", path, params=params)
+
+    def post(self, path, body=None, params=None):
+        return self.request("POST", path, body=body, params=params)
+
+    def put(self, path, body=None, params=None):
+        return self.request("PUT", path, body=body, params=params)
+
+    def calls_to(self, method, path):
+        return [c for c in self.calls if c == (method, path)]
+
+
+def make_reauth_runner(auth_file, cookie="new-cookie", csrf="new-csrf",
+                       exit_code=0):
+    """A fake re-auth command: records the commands it was asked
+    to run and — on a zero exit — rewrites the auth file with
+    fresh credentials, the way a real re-login helper would."""
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        if exit_code == 0:
+            Path(auth_file).write_text(
+                f"{cookie}\n{csrf}\n", encoding="utf-8")
+        return exit_code
+
+    run.calls = calls
+    return run
+
+
+class _CookieGateOpener:
+    """A urllib opener stand-in that 401s every request whose
+    Cookie header is not the fresh one, and records the Cookie
+    header of every request it saw — so a test can prove the
+    retry really carried the RELOADED credentials."""
+
+    def __init__(self, good_cookie="new-cookie"):
+        self.good_cookie = good_cookie
+        self.cookies = []
+
+    def open(self, req, timeout=None):
+        cookie = req.get_header("Cookie")
+        self.cookies.append(cookie)
+        if cookie != self.good_cookie:
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "unauthorized", {},
+                io.BytesIO(b'{"error": "session expired"}'),
+            )
+        return _FakeHttpResponse(200, b'{"state": "RUNNING"}')
+
+
+class TestGatewayReauth(unittest.TestCase):
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def _auth_file(self, tmp, cookie="old-cookie", csrf="old-csrf"):
+        path = Path(tmp) / "gateway-auth.txt"
+        path.write_text(f"{cookie}\n{csrf}\n", encoding="utf-8")
+        return path
+
+    # -- the client itself ------------------------------------------------------
+
+    def test_client_recovers_401_with_reloaded_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            opener = _CookieGateOpener()
+            inner = sweep.HttpClient(
+                "http://gw:8088",
+                headers={"Cookie": "old-cookie",
+                         "X-CSRF-Token": "old-csrf"},
+                opener=opener,
+            )
+            reauth = make_reauth_runner(auth_file)
+            client = sweep.ReauthClient(
+                inner, "fake-reauth", str(auth_file),
+                reauth_runner=reauth, log=lambda *a: None,
+            )
+            status, data = client.get("/StatusPing")
+            self.assertEqual(status, 200)
+            self.assertEqual(data, {"state": "RUNNING"})
+            # the re-auth command ran exactly once...
+            self.assertEqual(reauth.calls, ["fake-reauth"])
+            # ...and the retry carried the credentials reloaded
+            # from the rewritten auth file, not the stale ones
+            self.assertEqual(opener.cookies, ["old-cookie", "new-cookie"])
+            self.assertEqual(inner.headers["Cookie"], "new-cookie")
+            self.assertEqual(inner.headers["X-CSRF-Token"], "new-csrf")
+
+    def test_client_second_401_is_returned_not_retried_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            opener = _CookieGateOpener(good_cookie="never-issued")
+            inner = sweep.HttpClient(
+                "http://gw:8088",
+                headers={"Cookie": "old-cookie",
+                         "X-CSRF-Token": "old-csrf"},
+                opener=opener,
+            )
+            reauth = make_reauth_runner(auth_file)
+            client = sweep.ReauthClient(
+                inner, "fake-reauth", str(auth_file),
+                reauth_runner=reauth, log=lambda *a: None,
+            )
+            status, _data = client.get("/StatusPing")
+            # the second 401 stands — the call fails as it would
+            # without re-auth, after exactly one re-auth + retry
+            self.assertEqual(status, 401)
+            self.assertEqual(reauth.calls, ["fake-reauth"])
+            self.assertEqual(len(opener.cookies), 2)
+
+    def test_client_reauth_nonzero_exit_raises_reauth_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            inner = sweep.HttpClient(
+                "http://gw:8088",
+                headers={"Cookie": "old-cookie",
+                         "X-CSRF-Token": "old-csrf"},
+                opener=_CookieGateOpener(),
+            )
+            client = sweep.ReauthClient(
+                inner, "fake-reauth", str(auth_file),
+                reauth_runner=make_reauth_runner(auth_file, exit_code=3),
+                log=lambda *a: None,
+            )
+            with self.assertRaises(sweep.ReauthError) as ctx:
+                client.get("/StatusPing")
+            reason = str(ctx.exception)
+            self.assertIn("re-auth", reason)
+            self.assertIn("exit code 3", reason)
+            # credential values are never in the message
+            self.assertNotIn("old-cookie", reason)
+            self.assertNotIn("old-csrf", reason)
+
+    def test_auth_file_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope.txt"
+            with self.assertRaises(sweep.ReauthError):
+                sweep._load_gateway_auth_file(str(missing))
+            one_line = Path(tmp) / "one.txt"
+            one_line.write_text("only-a-cookie\n", encoding="utf-8")
+            with self.assertRaises(sweep.ReauthError) as ctx:
+                sweep._load_gateway_auth_file(str(one_line))
+            self.assertIn("exactly two lines", str(ctx.exception))
+            good = self._auth_file(tmp, "c1", "t1")
+            self.assertEqual(
+                sweep._load_gateway_auth_file(str(good)), ("c1", "t1"))
+
+    # -- runner level: the Dec 8 failure shape ----------------------------------
+
+    def test_scan_401_recovered_in_prune_step(self):
+        # the live failure: readiness passed, then the scan
+        # trigger — the step's next authenticated call — 401'd
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            sim = FakeSim(stats_series=climbing_stats(1))
+            gw = self._gateway()
+            scripted = StatusScriptClient(gw, {
+                ("POST", sweep._SCAN_PATH): [
+                    (401, {"error": "session expired"}),
+                ],
+            })
+            reauth = make_reauth_runner(auth_file)
+            measure = make_measure([(100, 4000)])
+            runner = make_runner(
+                sim, scripted, measure, mode="prune",
+                gateway_reauth_cmd="fake-reauth",
+                gateway_auth_file=str(auth_file),
+                reauth_runner=reauth,
+            )
+            self.assertIsInstance(runner.gateway, sweep.ReauthClient)
+            self.assertTrue(runner.gateway_reauth_configured)
+            report, ok = runner.run([6])
+            self.assertTrue(ok)
+            self.assertEqual(report["steps"][0]["status"], "measured")
+            self.assertEqual(reauth.calls, ["fake-reauth"])
+            # the retried scan went through with the reloaded
+            # credentials on the client
+            self.assertEqual(scripted.headers["Cookie"], "new-cookie")
+            self.assertEqual(scripted.headers["X-CSRF-Token"], "new-csrf")
+            self.assertEqual(
+                len(scripted.calls_to("POST", sweep._SCAN_PATH)), 2)
+            self.assertEqual(len(measure.calls), 1)
+            self.assertIs(
+                report["profile"]["gateway_reauth_configured"], True)
+
+    def test_401_without_reauth_configured_fails_as_before(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        scripted = StatusScriptClient(gw, {
+            ("POST", sweep._SCAN_PATH): [
+                (401, {"error": "session expired"}),
+            ],
+        })
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(sim, scripted, measure, mode="prune")
+        self.assertIs(runner.gateway, scripted)  # never wrapped
+        self.assertFalse(runner.gateway_reauth_configured)
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("401", row["failure_reason"])
+        # exactly one scan attempt — no retry happened
+        self.assertEqual(
+            len(scripted.calls_to("POST", sweep._SCAN_PATH)), 1)
+        self.assertEqual(measure.calls, [])
+
+    def test_401_twice_fails_step_after_a_single_reauth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            sim = FakeSim(stats_series=climbing_stats(1))
+            gw = self._gateway()
+            scripted = StatusScriptClient(gw, {
+                ("POST", sweep._SCAN_PATH): [
+                    (401, {"error": "session expired"}),
+                    (401, {"error": "still expired"}),
+                ],
+            })
+            reauth = make_reauth_runner(auth_file)
+            measure = make_measure([(100, 4000)])
+            runner = make_runner(
+                sim, scripted, measure, mode="prune",
+                gateway_reauth_cmd="fake-reauth",
+                gateway_auth_file=str(auth_file),
+                reauth_runner=reauth,
+            )
+            report, ok = runner.run([6])
+            self.assertFalse(ok)
+            row = report["steps"][0]
+            self.assertEqual(row["status"], "failed")
+            self.assertIn("401", row["failure_reason"])
+            self.assertEqual(reauth.calls, ["fake-reauth"])  # once only
+            self.assertEqual(
+                len(scripted.calls_to("POST", sweep._SCAN_PATH)), 2)
+            self.assertEqual(measure.calls, [])
+
+    def test_reauth_nonzero_exit_aborts_naming_reauth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            sim = FakeSim(stats_series=climbing_stats(1))
+            gw = self._gateway()
+            scripted = StatusScriptClient(gw, {
+                ("POST", sweep._SCAN_PATH): [
+                    (401, {"error": "session expired"}),
+                ],
+            })
+            measure = make_measure([(100, 4000)])
+            runner = make_runner(
+                sim, scripted, measure, mode="prune",
+                gateway_reauth_cmd="fake-reauth",
+                gateway_auth_file=str(auth_file),
+                reauth_runner=make_reauth_runner(auth_file, exit_code=3),
+            )
+            report, ok = runner.run([6])
+            self.assertFalse(ok)
+            # unrecoverable: the sweep aborts with the re-auth
+            # failure as its reason — not a bare 401 step failure
+            self.assertIsNotNone(report["aborted"])
+            self.assertIn("re-auth", report["aborted"]["reason"])
+            self.assertIn("exit code 3", report["aborted"]["reason"])
+            self.assertEqual(measure.calls, [])
+
+    def test_partial_reauth_config_disables_recovery(self):
+        # command without auth file (and vice versa): no wrapper,
+        # no recovery — a 401 fails exactly as before
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        scripted = StatusScriptClient(gw, {
+            ("POST", sweep._SCAN_PATH): [
+                (401, {"error": "session expired"}),
+            ],
+        })
+        runner = make_runner(
+            sim, scripted, make_measure([(100, 4000)]), mode="prune",
+            gateway_reauth_cmd="fake-reauth",  # no auth file
+        )
+        self.assertFalse(runner.gateway_reauth_configured)
+        self.assertIs(runner.gateway, scripted)
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        self.assertIn("401", report["steps"][0]["failure_reason"])
+
+    def test_reauth_defaults_from_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            env = dict(AUTH_ENV, GATEWAY_REAUTH_CMD="env-reauth",
+                       GATEWAY_AUTH_FILE=str(auth_file))
+            runner = make_runner(
+                FakeSim(), FakeGateway(), make_measure([]),
+                mode="prune", env=env,
+            )
+            self.assertTrue(runner.gateway_reauth_configured)
+            self.assertEqual(runner.gateway_reauth_cmd, "env-reauth")
+            self.assertEqual(runner.gateway_auth_file, str(auth_file))
+            self.assertIsInstance(runner.gateway, sweep.ReauthClient)
+
+    def test_gate_setup_401_recovered_no_restart_machinery(self):
+        # gate mode shares the client: a 401 in the one-time
+        # setup (here the trial guard, its first gateway call)
+        # recovers the same way — and gate mode still never
+        # pings StatusPing or restarts anything
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = self._auth_file(tmp)
+            sim = FakeSim(stats_series=climbing_stats(1))
+            gw = self._gateway()
+            _prepopulate_tree(gw, 6, devices=2)  # setup needs no repair
+            scripted = StatusScriptClient(gw, {
+                ("GET", sweep._TRIAL_PATH): [
+                    (401, {"error": "session expired"}),
+                ],
+            })
+            reauth = make_reauth_runner(auth_file)
+            measure = make_measure([(100, 4000)])
+            runner = make_runner(
+                sim, scripted, measure,  # gate mode (default)
+                gateway_reauth_cmd="fake-reauth",
+                gateway_auth_file=str(auth_file),
+                reauth_runner=reauth,
+            )
+            report, ok = runner.run([6])
+            self.assertTrue(ok)
+            self.assertEqual(report["steps"][0]["status"], "measured")
+            self.assertEqual(reauth.calls, ["fake-reauth"])
+            self.assertEqual(
+                [c for c in gw.calls if c[1] == sweep._PING_PATH], [])
+            self.assertEqual(len(measure.calls), 1)
+
+    def test_dry_plan_shows_reauth_state(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GATEWAY_REAUTH_CMD", None)
+            os.environ.pop("GATEWAY_AUTH_FILE", None)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = sweep.main([
+                    "--gateway-url", "http://gw:8088", "--dry-plan",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("re-auth NOT configured", out.getvalue())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = sweep.main([
+                    "--gateway-url", "http://gw:8088", "--dry-plan",
+                    "--gateway-reauth-cmd", "relogin.sh",
+                    "--gateway-auth-file", "/tmp/auth.txt",
+                ])
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("re-auth configured", text)
+            # the configured values themselves are never printed
+            self.assertNotIn("relogin.sh", text)
+            self.assertNotIn("/tmp/auth.txt", text)
+
+
+# ---------------------------------------------------------------------------
+# Post-restart verification (chunk R): the pre-restart export
+# verified the prune's disables in the config STORE, but —
+# observed live Dec 8 — the restarted gateway intermittently
+# loads a tree where they did not stick (fully enabled again).
+# A prune step that restarted must re-export and verify the
+# enabled count BEFORE the stats reset / scan / settle.
+# ---------------------------------------------------------------------------
+
+
+class RestartFlipClient:
+    """Delegates to a FakeGateway; just before the THIRD tags
+    export of the run — a prune step's post-restart verification
+    export (prune export, pre-restart verify, post-restart
+    verify) — it un-disables the named stale tag in the store,
+    simulating a restarted gateway that loaded a tree where the
+    prune's disable import did not survive."""
+
+    def __init__(self, inner, folder, name):
+        self.inner = inner
+        self.folder = folder
+        self.name = name
+        self.exports = 0
+
+    def request(self, method, path, body=None, params=None):
+        if method == "GET" and path == sweep._EXPORT_PATH:
+            self.exports += 1
+            if self.exports == 3:
+                cfg = self.inner.tag_config(self.folder, self.name)
+                if cfg is not None:
+                    cfg.pop("enabled", None)
+        return self.inner.request(method, path, body=body, params=params)
+
+    def get(self, path, params=None):
+        return self.request("GET", path, params=params)
+
+    def post(self, path, body=None, params=None):
+        return self.request("POST", path, body=body, params=params)
+
+    def put(self, path, body=None, params=None):
+        return self.request("PUT", path, body=body, params=params)
+
+
+class RepairFlipClient:
+    """Like RestartFlipClient, but the flip fires on a chosen
+    set of export numbers — the post-restart check export(s)
+    and the repair round's diff export(s) — so a repair round
+    sees the re-enabled tag and can re-disable it. Flipping
+    on exports {3, 4} lets the first repair round converge;
+    flipping on every export from the 3rd on makes the tree
+    never converge (the always-wrong case)."""
+
+    def __init__(self, inner, folder, name, flip_exports):
+        self.inner = inner
+        self.folder = folder
+        self.name = name
+        self.flip_exports = set(flip_exports)
+        self.exports = 0
+
+    def request(self, method, path, body=None, params=None):
+        if method == "GET" and path == sweep._EXPORT_PATH:
+            self.exports += 1
+            if self.exports in self.flip_exports:
+                cfg = self.inner.tag_config(self.folder, self.name)
+                if cfg is not None:
+                    cfg.pop("enabled", None)
+        return self.inner.request(method, path, body=body, params=params)
+
+    def get(self, path, params=None):
+        return self.request("GET", path, params=params)
+
+    def post(self, path, body=None, params=None):
+        return self.request("POST", path, body=body, params=params)
+
+    def put(self, path, body=None, params=None):
+        return self.request("PUT", path, body=body, params=params)
+
+
+class PayloadFlipClient:
+    """Flips a tag to enabled in the EXPORT PAYLOAD only (the
+    store keeps it disabled) on a chosen set of export
+    numbers — the check sees the tag enabled, but a repair
+    round's fresh export finds nothing stale to disable, so
+    the round changes nothing. Unlike RepairFlipClient, which
+    mutates the store (a gateway that really re-enabled the
+    tag), this one models an export that disagrees with the
+    store."""
+
+    def __init__(self, inner, folder, name, flip_exports):
+        self.inner = inner
+        self.folder = folder
+        self.name = name
+        self.flip_exports = set(flip_exports)
+        self.exports = 0
+
+    def request(self, method, path, body=None, params=None):
+        status, data = self.inner.request(
+            method, path, body=body, params=params)
+        if method == "GET" and path == sweep._EXPORT_PATH:
+            self.exports += 1
+            if self.exports in self.flip_exports and isinstance(
+                    data, dict):
+                for node in (data.get("tags") or []):
+                    if node.get("name") == self.folder:
+                        for tag in node.get("tags") or []:
+                            if tag.get("name") == self.name:
+                                tag.pop("enabled", None)
+        return status, data
+
+    def get(self, path, params=None):
+        return self.request("GET", path, params=params)
+
+    def post(self, path, body=None, params=None):
+        return self.request("POST", path, body=body, params=params)
+
+    def put(self, path, body=None, params=None):
+        return self.request("PUT", path, body=body, params=params)
+
+
+class DropPlanClient:
+    """Removes the first ENABLED tag of a folder from the store
+    just before a chosen tags export — simulating a restarted
+    gateway that loaded a tree MISSING plan tags (too few
+    enabled), so the repair must re-import the step's plan.
+    (The first stored tag may be an already-disabled stale tag,
+    which would not change the enabled count — hence the
+    enabled-only choice.)"""
+
+    def __init__(self, inner, folder, drop_on_export=3):
+        self.inner = inner
+        self.folder = folder
+        self.drop_on_export = drop_on_export
+        self.exports = 0
+        self.dropped = False
+
+    def request(self, method, path, body=None, params=None):
+        if method == "GET" and path == sweep._EXPORT_PATH:
+            self.exports += 1
+            if self.exports == self.drop_on_export and not self.dropped:
+                self.dropped = True
+                root = self.inner.tag_root
+                node = self.inner._find_folder(root["tags"], self.folder)
+                if node is not None:
+                    tags = node.get("tags") or []
+                    for idx, tag in enumerate(tags):
+                        if tag.get("enabled") is not False:
+                            del tags[idx]
+                            break
+        return self.inner.request(method, path, body=body, params=params)
+
+    def get(self, path, params=None):
+        return self.request("GET", path, params=params)
+
+    def post(self, path, body=None, params=None):
+        return self.request("POST", path, body=body, params=params)
+
+    def put(self, path, body=None, params=None):
+        return self.request("PUT", path, body=body, params=params)
+
+
+class TestPostRestartVerify(unittest.TestCase):
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def test_post_restart_mismatch_repaired_step_measures(self):
+        # Chunk S: the chunk R flip (the restarted gateway
+        # loaded the prune's disables as enabled again) is now
+        # REPAIRED, not failed — the repair round re-disables
+        # the stale tag, restarts, re-verifies, and the step
+        # measures with prune_repairs: 1 on its row.
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flip = RestartFlipClient(gw, "Stress01", "Stale_A")
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flip, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        # two restarts (initial + one repair round) and five
+        # exports (prune, pre-restart verify, post-restart
+        # check, repair diff, post-repair check)
+        self.assertEqual(restart.calls,
+                         ["fake-restart", "fake-restart"])
+        self.assertEqual(flip.exports, 5)
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "measured")
+        self.assertEqual(row.get("prune_repairs"), 1)
+        self.assertEqual(len(measure.calls), 1)
+        self.assertNotIn("MISALIGNED", report["leave_state"])
+        self.assertEqual(
+            report["profile"]["prune_settle_seconds"], 30)
+        self.assertEqual(report["profile"]["prune_repair_rounds"], 2)
+
+    def test_post_restart_mismatch_rounds_zero_is_chunk_r(self):
+        # prune_repair_rounds=0 is exactly the chunk R
+        # verify-once behaviour: the same flip now fails the
+        # step with the chunk R message, no repair, one restart,
+        # three exports, nothing measured.
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flip = RestartFlipClient(gw, "Stress01", "Stale_A")
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flip, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+            prune_repair_rounds=0,
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        # the restart really happened and the post-restart export
+        # really was taken — the step failed on ITS evidence
+        self.assertEqual(restart.calls, ["fake-restart"])
+        self.assertEqual(flip.exports, 3)
+        self.assertEqual(len(report["steps"]), 1)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        reason = row["failure_reason"]
+        self.assertIn("post-restart config mismatch", reason)
+        self.assertIn("expected 6 enabled tags", reason)
+        self.assertIn("found 7", reason)
+        self.assertIn(
+            "the prune's disable import did not survive the "
+            "gateway restart", reason)
+        # no repair was attempted, so no repair history either
+        self.assertNotIn("repair", reason)
+        # nothing was measured, and the sim counters were never
+        # reset for a measurement that must not happen
+        self.assertEqual(measure.calls, [])
+        self.assertEqual(sim.calls_to("POST", "/api/stats/reset"), [])
+        # leave-state: the step failed AFTER the sim was
+        # reconfigured, so it names both configurations and
+        # warns about misalignment
+        leave = report["leave_state"]
+        self.assertIn("reconfigured to 6 tags", leave)
+        self.assertIn("expected to hold 6 enabled tags", leave)
+        self.assertIn("MISALIGNED", leave)
+
+    def test_post_restart_verify_passes_step_proceeds(self):
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, gw, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(report["steps"][0]["status"], "measured")
+        self.assertEqual(len(measure.calls), 1)
+        # three exports: prune, pre-restart verify, post-restart
+        # verify
+        exports = [c for c in gw.calls if c[1] == sweep._EXPORT_PATH]
+        self.assertEqual(len(exports), 3)
+        self.assertNotIn("MISALIGNED", report["leave_state"])
+
+    def test_no_restart_no_post_restart_verify(self):
+        # nothing disabled -> no restart -> no third export: the
+        # post-restart check runs ONLY when a restart happened
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()  # no stale tags anywhere
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, gw, measure, mode="prune",
+            gateway_restart_cmd="fake-restart",
+            restart_runner=make_restart_runner(),
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        exports = [c for c in gw.calls if c[1] == sweep._EXPORT_PATH]
+        self.assertEqual(len(exports), 2)  # prune + verify only
+
+    def test_import_phase_failure_leave_state_names_both_configs(self):
+        # a failure from the import phase onward (here the
+        # pre-restart count verification, after the sim was
+        # reconfigured) also carries the misalignment warning
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.lose_imported_tags_for = {"Stress02"}
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]), mode="prune")
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        leave = report["leave_state"]
+        self.assertIn("reconfigured to 6 tags", leave)
+        self.assertIn("expected to hold 6 enabled tags", leave)
+        self.assertIn("MISALIGNED", leave)
+
+    def test_failure_before_reconfigure_has_no_misalignment_note(self):
+        # the trial guard dies at the transport layer before
+        # anything was changed: the leave-state must NOT claim a
+        # misalignment that never happened
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        flaky = FlakyClient(gw, {
+            ("GET", sweep._TRIAL_PATH): [
+                ConnectionResetError(54, "Connection reset by peer")
+                for _ in range(10)
+            ],
+        })
+        runner = make_runner(
+            sim, flaky, make_measure([(100, 4000)]), mode="prune")
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        self.assertEqual(report["steps"][0]["status"], "failed")
+        self.assertNotIn("MISALIGNED", report["leave_state"])
+        self.assertEqual(sim.calls_to("PUT", "/api/config"), [])
+
+
+# ---------------------------------------------------------------------------
+# Prune repair (chunk S): the post-restart verification (chunk R)
+# proved the restarted gateway's tree can come back wrong — the
+# prune's disables lost across the restart. A prune step now
+# waits after a disable import before restarting (prune settle)
+# and, when the post-restart check still finds a mismatch,
+# repairs in a bounded loop (re-disable stale tags, or re-import
+# the plan) and re-verifies after each repair restart.
+# ---------------------------------------------------------------------------
+
+
+class TestPruneRepair(unittest.TestCase):
+    def _gateway(self):
+        gw = FakeGateway()
+        gw.add_device("Stress01", 502)
+        return gw
+
+    def _recording_sleep(self):
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+
+        sleep.calls = sleeps
+        return sleep
+
+    # -- the repair loop ------------------------------------------------------
+
+    def test_repair_converges_after_one_round(self):
+        # flip on exports 3 (post-restart check) and 4 (the
+        # repair's diff export): the repair round sees the
+        # re-enabled stale tag, re-disables it, restarts, and
+        # the post-repair check matches — the step measures
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flip = RepairFlipClient(gw, "Stress01", "Stale_A", {3, 4})
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flip, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(report["steps"][0]["status"], "measured")
+        self.assertEqual(report["steps"][0].get("prune_repairs"), 1)
+        # initial restart + one repair restart; five exports
+        # (prune, pre-restart verify, post-restart check, repair
+        # diff, post-repair check)
+        self.assertEqual(restart.calls,
+                         ["fake-restart", "fake-restart"])
+        self.assertEqual(flip.exports, 5)
+        self.assertEqual(len(measure.calls), 1)
+        self.assertNotIn("MISALIGNED", report["leave_state"])
+
+    def test_always_wrong_fails_after_budget_with_history(self):
+        # flip on every export from the 3rd on: the tree never
+        # converges — after the budget the step fails with the
+        # chunk R mismatch message PLUS the repair history
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flip = RepairFlipClient(gw, "Stress01", "Stale_A",
+                                set(range(3, 20)))
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flip, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        reason = row["failure_reason"]
+        self.assertIn("post-restart config mismatch", reason)
+        self.assertIn("expected 6 enabled tags", reason)
+        self.assertIn("found 7", reason)
+        self.assertIn("prune repair attempted 2 round(s)", reason)
+        self.assertIn(
+            "enabled counts seen after each restart: 7, 7, 7",
+            reason)
+        # initial restart + two repair restarts; seven exports
+        self.assertEqual(len(restart.calls), 3)
+        self.assertEqual(flip.exports, 7)
+        self.assertEqual(measure.calls, [])
+        self.assertEqual(sim.calls_to("POST", "/api/stats/reset"), [])
+        # the leave-state names the misalignment AND the
+        # repair attempts
+        leave = report["leave_state"]
+        self.assertIn("MISALIGNED", leave)
+        self.assertIn("attempted 2 repair round(s)", leave)
+
+    def test_zero_actionable_repair_fails_immediately(self):
+        # flip only in the post-restart check export's PAYLOAD
+        # (the store keeps the tag disabled): the repair
+        # round's diff export finds nothing stale to disable,
+        # so the step fails at once — no second restart burned
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        flip = PayloadFlipClient(gw, "Stress01", "Stale_A", {3})
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, flip, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertFalse(ok)
+        row = report["steps"][0]
+        self.assertEqual(row["status"], "failed")
+        reason = row["failure_reason"]
+        self.assertIn("post-restart config mismatch", reason)
+        self.assertIn("changed nothing", reason)
+        self.assertIn("nothing left to repair with", reason)
+        self.assertEqual(restart.calls, ["fake-restart"])
+        self.assertEqual(flip.exports, 4)
+        self.assertEqual(measure.calls, [])
+
+    def test_too_few_enabled_repaired_by_plan_reimport(self):
+        # the restarted gateway loaded a tree MISSING a plan
+        # tag (5 enabled vs 6): the repair re-imports the
+        # step's plan, restarts, and the check matches
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        drop = DropPlanClient(gw, "Stress01", drop_on_export=3)
+        restart = make_restart_runner()
+        measure = make_measure([(100, 4000)])
+        runner = make_runner(
+            sim, drop, measure, mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertEqual(report["steps"][0]["status"], "measured")
+        self.assertEqual(report["steps"][0].get("prune_repairs"), 1)
+        # initial restart + one repair restart; four exports
+        # (the F<E repair needs no diff export before it
+        # re-imports the plan)
+        self.assertEqual(restart.calls,
+                         ["fake-restart", "fake-restart"])
+        self.assertEqual(drop.exports, 4)
+        # five imports: the initial disable (1), the step's
+        # per-device import (2 chunks), and the repair's
+        # re-import of the plan (2 chunks)
+        imports = [c for c in gw.calls
+                   if c[0] == "POST" and c[1] == sweep._IMPORT_PATH]
+        self.assertEqual(len(imports), 5)
+        self.assertEqual(len(measure.calls), 1)
+
+    # -- the prune settle -------------------------------------------------------
+
+    def test_settle_wait_present_when_disabled(self):
+        # a prune that disabled tags waits the settle before
+        # the restart — recorded here by the fake sleep
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        gw.add_stale_tags("Stress01", ["Stale_A"])
+        sleep = self._recording_sleep()
+        restart = make_restart_runner()
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]), mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+            prune_settle_seconds=7, sleep=sleep,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertIn(7.0, sleep.calls)
+        self.assertEqual(restart.calls, ["fake-restart"])
+
+    def test_settle_wait_absent_when_nothing_disabled(self):
+        # nothing disabled -> no restart -> no settle wait at
+        # all (the scan settle is the only other wait, and it
+        # is the runner's settle_seconds, not the prune settle)
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()  # no stale tags anywhere
+        sleep = self._recording_sleep()
+        restart = make_restart_runner()
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]), mode="prune",
+            gateway_restart_cmd="fake-restart", restart_runner=restart,
+            prune_settle_seconds=7, sleep=sleep,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertNotIn(7.0, sleep.calls)
+        self.assertEqual(restart.calls, [])
+
+    # -- validation + CLI -------------------------------------------------------
+
+    def test_validate_prune_repair_settings(self):
+        sweep.validate_prune_repair_settings(0, 0)
+        sweep.validate_prune_repair_settings(30, 2)
+        sweep.validate_prune_repair_settings(600, 5)
+        sweep.validate_prune_repair_settings(30.5, 2)
+        for bad_settle, bad_rounds in (
+                (-1, 2), (601, 2), ("30", 2), (True, 2),
+                (30, -1), (30, 6), (30, 1.5), (30, True)):
+            with self.assertRaises(ValueError, msg=str(
+                    (bad_settle, bad_rounds))):
+                sweep.validate_prune_repair_settings(
+                    bad_settle, bad_rounds)
+
+    def test_runner_rejects_bad_prune_knobs(self):
+        with self.assertRaises(ValueError):
+            make_runner(FakeSim(), FakeGateway(),
+                        make_measure([]), mode="prune",
+                        prune_settle_seconds=-1)
+        with self.assertRaises(ValueError):
+            make_runner(FakeSim(), FakeGateway(),
+                        make_measure([]), mode="prune",
+                        prune_repair_rounds=6)
+
+    def test_cli_rejects_bad_prune_knobs_and_dry_plan_names_them(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GATEWAY_RESTART_CMD", None)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = sweep.main([
+                    "--gateway-url", "http://gw:8088", "--mode", "prune",
+                    "--prune-settle-seconds", "-1",
+                ])
+            self.assertEqual(rc, 2)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = sweep.main([
+                    "--gateway-url", "http://gw:8088", "--mode", "prune",
+                    "--prune-repair-rounds", "6",
+                ])
+            self.assertEqual(rc, 2)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = sweep.main([
+                    "--gateway-url", "http://gw:8088", "--mode", "prune",
+                    "--dry-plan",
+                ])
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("prune repair", text)
+            self.assertIn("30s", text)
+            self.assertIn("2 round(s)", text)
+
+    def test_prune_repairs_recorded_in_saved_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = FakeSim(stats_series=climbing_stats(1))
+            gw = self._gateway()
+            gw.add_stale_tags("Stress01", ["Stale_A"])
+            flip = RepairFlipClient(gw, "Stress01", "Stale_A", {3, 4})
+            runner = make_runner(
+                sim, flip, make_measure([(100, 4000)]), mode="prune",
+                gateway_restart_cmd="fake-restart",
+                restart_runner=make_restart_runner(),
+            )
+            report, ok = runner.run([6])
+            self.assertTrue(ok)
+            json_path, md_path = sweep.save_sweep(report, Path(tmp))
+            saved = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["steps"][0]["prune_repairs"], 1)
+            self.assertEqual(
+                saved["profile"]["prune_settle_seconds"], 30)
+            self.assertEqual(
+                saved["profile"]["prune_repair_rounds"], 2)
+            md = md_path.read_text(encoding="utf-8")
+            self.assertIn("‡", md)
+            self.assertIn("Prune-repair step", md)
+            self.assertIn("| Prune settle (s) | 30.00 |", md)
+            self.assertIn("| Prune repair rounds | 2 |", md)
+
+    def test_gate_never_touches_prune_repair(self):
+        # gate mode never restarts, so it never settles or
+        # repairs — and the prune knobs stay out of its profile
+        sim = FakeSim(stats_series=climbing_stats(1))
+        gw = self._gateway()
+        _prepopulate_tree(gw, 6, devices=2)
+        sleep = self._recording_sleep()
+        runner = make_runner(
+            sim, gw, make_measure([(100, 4000)]),
+            prune_settle_seconds=7, sleep=sleep,
+        )
+        report, ok = runner.run([6])
+        self.assertTrue(ok)
+        self.assertNotIn(7.0, sleep.calls)
+        self.assertNotIn("prune_settle_seconds",
+                         report["profile"])
+        self.assertNotIn("prune_repair_rounds", report["profile"])
+        self.assertNotIn("prune_repairs", report["steps"][0])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ import re
 import socket
 from datetime import datetime, timezone
 
+from .faults import describe_fault
 from .plan import TAG_GROUPS, build_plan
 
 REPORT_VERSION = 1
@@ -200,6 +201,7 @@ def build_report(sim, duration_seconds: float, label: str, gateway_info: dict) -
             "cpu_count": os.cpu_count(),
         },
         "gateway": dict(gateway_info or {}),
+        "faults": _faults_snapshot(sim, plans),
         "results": snapshot,
         "derived": {
             "avg_requests_per_sec": per_sec(requests),
@@ -224,6 +226,36 @@ def build_report(sim, duration_seconds: float, label: str, gateway_info: dict) -
     }
     report["scorecard"] = build_scorecard(report)
     return report
+
+
+def _faults_snapshot(sim, plans) -> dict:
+    """Snapshot of active fault injections at report build time:
+    the *effective* fault per device plus the ``all`` slot. Simulators
+    without a fault registry (older fakes) report no faults."""
+    registry = getattr(sim, "faults", None)
+    if registry is None or not hasattr(registry, "effective_snapshot"):
+        return {"devices": {}, "all": None}
+    try:
+        return registry.effective_snapshot([p.name for p in plans])
+    except Exception:
+        return {"devices": {}, "all": None}
+
+
+def faults_line(report: dict) -> str:
+    """The scorecard's one-line fault summary: 'none', or the active
+    faults as 'Device: description' entries. When the ``all`` slot is
+    set it is named once instead of repeated for every device."""
+    faults = report.get("faults") or {}
+    devices = faults.get("devices") or {}
+    shared = faults.get("all")
+    if shared:
+        return f"all devices: {describe_fault(shared)}"
+    active = [
+        f"{name}: {describe_fault(fault)}"
+        for name, fault in devices.items()
+        if fault
+    ]
+    return "; ".join(active) if active else "none"
 
 
 def compute_verdict(report: dict) -> str | None:
@@ -397,6 +429,9 @@ def _scorecard_lines(report: dict) -> list[str]:
         row("Gateway memory peak", _fmt_bytes(card["gateway_rss_bytes_peak"]))
     if card.get("gateway_ping_ms_p95") is not None:
         row("Gateway ping p95", f"{_fmt(card['gateway_ping_ms_p95'], 3)} ms")
+    # Always shown (unlike the evidence rows above): a run measured
+    # under fault injection must never read as a clean run.
+    row("Faults active", faults_line(report))
 
     lines = ["## Scorecard", "", "| Metric | Value |", "|---|---|"] + rows
     verdict = card.get("verdict")

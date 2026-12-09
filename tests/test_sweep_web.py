@@ -6,7 +6,13 @@ Covers GET /api/sweep (status snapshot), POST /api/sweep/start
 finished web sweep saves. Chunk M adds the mode surface: the
 body's `mode` field (gate default / prune), mode-scoped ladder
 validation, and the restored chunk K gateway-restart-command
-plumbing for prune mode (TestSweepRestartCmd). The runner is
+plumbing for prune mode (TestSweepRestartCmd). Chunk P adds the
+knee-refinement body fields (refine / refine_tolerance_tags /
+refine_max_steps): validation 400s, defaults, and the fields
+reaching the runner and the config snapshot. Chunk R adds the
+gateway re-auth pair (TestSweepReauth): gateway_reauth_cmd /
+gateway_auth_file accepted in both modes, env defaults, the
+runner kwargs, and the bool-only snapshot rule. The runner is
 injected through
 make_server's sweep_runner_factory, so no real sweep runs: the
 fake runner honours the real runner's progress/stop_event contract
@@ -89,6 +95,29 @@ def restart_cmd_env(value=None):
             os.environ.pop("GATEWAY_RESTART_CMD", None)
         else:
             os.environ["GATEWAY_RESTART_CMD"] = saved
+
+
+@contextlib.contextmanager
+def reauth_env(cmd=None, auth_file=None):
+    """Set (or clear) the GATEWAY_REAUTH_CMD / GATEWAY_AUTH_FILE
+    pair in the server env, restoring the previous values
+    afterwards."""
+    keys = ("GATEWAY_REAUTH_CMD", "GATEWAY_AUTH_FILE")
+    saved = {k: os.environ.get(k) for k in keys}
+    for key, value in (("GATEWAY_REAUTH_CMD", cmd),
+                       ("GATEWAY_AUTH_FILE", auth_file)):
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +367,11 @@ class TestSweepStatus(SweepWebBase):
         self.assertIn(b"sweepauth", body)
         self.assertIn(b"Gateway auth not", body)
         self.assertIn(b"GATEWAY_COOKIE", body)
+        # chunk P: the knee-refinement controls (checkbox checked
+        # by default + tolerance input)
+        self.assertIn(b"sweep_refine", body)
+        self.assertIn(b"sweep_refine_tolerance", body)
+        self.assertIn(b"Refine the knee", body)
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +472,57 @@ class TestSweepStartValidation(SweepWebBase):
             runner = FakeRunner.instances[-1]
             self.assertEqual(runner.kwargs["mode"], "prune")
 
+    def test_bad_refine_settings_is_400(self):
+        # chunk P: knee-refinement knobs validate like the rest of
+        # the body — tolerance >= 0, max steps 0..10, refine a bool
+        with gateway_env(True):
+            cases = (
+                ({"refine_tolerance_tags": -1}, "refine_tolerance_tags"),
+                ({"refine_tolerance_tags": "abc"},
+                 "refine_tolerance_tags"),
+                ({"refine_tolerance_tags": True},
+                 "refine_tolerance_tags"),
+                ({"refine_max_steps": 11}, "refine_max_steps"),
+                ({"refine_max_steps": -1}, "refine_max_steps"),
+                ({"refine": "yes"}, "refine"),
+            )
+            for extra, field in cases:
+                body = dict(VALID_BODY, **extra)
+                status, _, resp = _request(
+                    self.base, "POST", "/api/sweep/start", body
+                )
+                self.assertEqual(status, 400, extra)
+                self.assertIn(field, json.loads(resp)["error"])
+        self.assertEqual(FakeRunner.instances, [])
+
+    def test_bad_prune_repair_settings_is_400(self):
+        # chunk S: prune-repair knobs validate like the rest of
+        # the body — settle 0..600 (a number), repair rounds an
+        # integer 0..5
+        with gateway_env(True):
+            cases = (
+                ({"prune_settle_seconds": -1},
+                 "prune_settle_seconds"),
+                ({"prune_settle_seconds": 601},
+                 "prune_settle_seconds"),
+                ({"prune_settle_seconds": "30"},
+                 "prune_settle_seconds"),
+                ({"prune_settle_seconds": True},
+                 "prune_settle_seconds"),
+                ({"prune_repair_rounds": -1}, "prune_repair_rounds"),
+                ({"prune_repair_rounds": 6}, "prune_repair_rounds"),
+                ({"prune_repair_rounds": 1.5}, "prune_repair_rounds"),
+                ({"prune_repair_rounds": True}, "prune_repair_rounds"),
+            )
+            for extra, field in cases:
+                body = dict(VALID_BODY, mode="prune", **extra)
+                status, _, resp = _request(
+                    self.base, "POST", "/api/sweep/start", body
+                )
+                self.assertEqual(status, 400, extra)
+                self.assertIn(field, json.loads(resp)["error"])
+        self.assertEqual(FakeRunner.instances, [])
+
     def test_non_object_body_is_400(self):
         with gateway_env(True):
             status, _, _ = _request(
@@ -512,6 +597,80 @@ class TestSweepRun(SweepWebBase):
             self.assertEqual(status, 200)
             labels = [r["label"] for r in json.loads(body)["reports"]]
             self.assertIn("webtest", labels)
+
+
+    def test_refine_fields_reach_runner_and_snapshot(self):
+        # chunk P: explicit refine fields land in the config
+        # snapshot and the runner call; an omitted body gets the
+        # defaults (on, 5000, 4)
+        with gateway_env(True):
+            body = dict(VALID_BODY, refine=False,
+                        refine_tolerance_tags=1234,
+                        refine_max_steps=2)
+            status, _, _ = _request(
+                self.base, "POST", "/api/sweep/start", body
+            )
+            self.assertEqual(status, 202)
+            final = self.wait_for_state("completed")
+            self.assertIs(final["config"]["refine"], False)
+            self.assertEqual(final["config"]["refine_tolerance_tags"],
+                             1234)
+            self.assertEqual(final["config"]["refine_max_steps"], 2)
+            runner = FakeRunner.instances[-1]
+            self.assertIs(runner.kwargs["refine"], False)
+            self.assertEqual(runner.kwargs["refine_tolerance_tags"],
+                             1234)
+            self.assertEqual(runner.kwargs["refine_max_steps"], 2)
+
+            status, _, _ = _request(
+                self.base, "POST", "/api/sweep/start", VALID_BODY
+            )
+            self.assertEqual(status, 202)
+            final = self.wait_for_state("completed")
+            self.assertIs(final["config"]["refine"], True)
+            self.assertEqual(final["config"]["refine_tolerance_tags"],
+                             5000)
+            self.assertEqual(final["config"]["refine_max_steps"], 4)
+            runner = FakeRunner.instances[-1]
+            self.assertIs(runner.kwargs["refine"], True)
+            self.assertEqual(runner.kwargs["refine_tolerance_tags"],
+                             5000)
+            self.assertEqual(runner.kwargs["refine_max_steps"], 4)
+
+    def test_prune_repair_fields_reach_runner_and_snapshot(self):
+        # chunk S: explicit prune-repair fields land in the
+        # config snapshot and the runner call (prune mode
+        # only); an omitted body gets the defaults (30 s, 2)
+        with gateway_env(True):
+            body = dict(VALID_BODY, mode="prune",
+                        prune_settle_seconds=7,
+                        prune_repair_rounds=1)
+            status, _, _ = _request(
+                self.base, "POST", "/api/sweep/start", body
+            )
+            self.assertEqual(status, 202)
+            final = self.wait_for_state("completed")
+            self.assertEqual(final["config"]["prune_settle_seconds"],
+                             7.0)
+            self.assertEqual(final["config"]["prune_repair_rounds"], 1)
+            runner = FakeRunner.instances[-1]
+            self.assertEqual(runner.kwargs["prune_settle_seconds"],
+                             7.0)
+            self.assertEqual(runner.kwargs["prune_repair_rounds"], 1)
+
+            body = dict(VALID_BODY, mode="prune")
+            status, _, _ = _request(
+                self.base, "POST", "/api/sweep/start", body
+            )
+            self.assertEqual(status, 202)
+            final = self.wait_for_state("completed")
+            self.assertEqual(final["config"]["prune_settle_seconds"],
+                             30.0)
+            self.assertEqual(final["config"]["prune_repair_rounds"], 2)
+            runner = FakeRunner.instances[-1]
+            self.assertEqual(runner.kwargs["prune_settle_seconds"],
+                             30.0)
+            self.assertEqual(runner.kwargs["prune_repair_rounds"], 2)
 
 
 class TestSweepStopFlow(SweepWebBase):
@@ -623,6 +782,122 @@ class TestSweepRestartCmd(SweepWebBase):
         self.assertIsNone(runner.kwargs["gateway_restart_cmd"])
         self.assertEqual(final["config"]["mode"], "gate")
         self.assertNotIn("gateway_restart_cmd", final["config"])
+
+
+# ---------------------------------------------------------------------------
+# Gateway re-auth (chunk R): the re-auth pair — command + auth
+# file — is accepted in BOTH modes (the gateway client is
+# shared), defaults from the server env, reaches the runner, and
+# is never stored in the status: snapshots carry only the
+# gateway_reauth_configured bool.
+# ---------------------------------------------------------------------------
+
+
+class TestSweepReauth(SweepWebBase):
+    def setUp(self):
+        super().setUp()
+        self._env = reauth_env(None, None)
+        self._env.__enter__()
+        self.addCleanup(self._env.__exit__, None, None, None)
+
+    def _start(self, body):
+        with gateway_env(True):
+            status, _, _ = _request(
+                self.base, "POST", "/api/sweep/start", body
+            )
+            self.assertEqual(status, 202)
+            return self.wait_for_state("completed")
+
+    def test_idle_snapshot_reports_reauth_unconfigured(self):
+        status, _, body = _request(self.base, "GET", "/api/sweep")
+        self.assertEqual(status, 200)
+        self.assertIn("gateway_reauth_configured", json.loads(body))
+        self.assertFalse(json.loads(body)["gateway_reauth_configured"])
+
+    def test_body_reauth_reaches_runner_but_not_snapshot(self):
+        final = self._start(dict(
+            VALID_BODY, mode="prune",
+            gateway_reauth_cmd="relogin.sh",
+            gateway_auth_file="/tmp/gateway-auth.txt"))
+        runner = FakeRunner.instances[-1]
+        self.assertEqual(runner.kwargs["gateway_reauth_cmd"], "relogin.sh")
+        self.assertEqual(
+            runner.kwargs["gateway_auth_file"], "/tmp/gateway-auth.txt")
+        # neither value is stored in the status config; only the
+        # bool is reported
+        self.assertNotIn("gateway_reauth_cmd", final["config"])
+        self.assertNotIn("gateway_auth_file", final["config"])
+        self.assertTrue(final["gateway_reauth_configured"])
+
+    def test_env_reauth_pair_used_when_body_omits_it(self):
+        with reauth_env("env-relogin.sh", "/tmp/env-auth.txt"):
+            final = self._start(dict(VALID_BODY, mode="prune"))
+        runner = FakeRunner.instances[-1]
+        self.assertEqual(
+            runner.kwargs["gateway_reauth_cmd"], "env-relogin.sh")
+        self.assertEqual(
+            runner.kwargs["gateway_auth_file"], "/tmp/env-auth.txt")
+        self.assertTrue(final["gateway_reauth_configured"])
+
+    def test_reauth_not_configured_anywhere(self):
+        final = self._start(dict(VALID_BODY, mode="prune"))
+        runner = FakeRunner.instances[-1]
+        self.assertIsNone(runner.kwargs["gateway_reauth_cmd"])
+        self.assertIsNone(runner.kwargs["gateway_auth_file"])
+        self.assertFalse(final["gateway_reauth_configured"])
+
+    def test_half_a_pair_is_not_configured(self):
+        # the command alone (no auth file anywhere) cannot
+        # recover a session: the bool stays false
+        final = self._start(dict(
+            VALID_BODY, mode="prune", gateway_reauth_cmd="relogin.sh"))
+        runner = FakeRunner.instances[-1]
+        self.assertEqual(runner.kwargs["gateway_reauth_cmd"], "relogin.sh")
+        self.assertIsNone(runner.kwargs["gateway_auth_file"])
+        self.assertFalse(final["gateway_reauth_configured"])
+
+    def test_gate_mode_also_accepts_reauth(self):
+        # unlike the prune-scoped restart command, the re-auth
+        # pair is part of the contract in gate mode too — the
+        # gateway client (and its setup calls) is shared
+        final = self._start(dict(
+            VALID_BODY,
+            gateway_reauth_cmd="relogin.sh",
+            gateway_auth_file="/tmp/gateway-auth.txt"))
+        runner = FakeRunner.instances[-1]
+        self.assertEqual(final["config"]["mode"], "gate")
+        self.assertEqual(runner.kwargs["gateway_reauth_cmd"], "relogin.sh")
+        self.assertEqual(
+            runner.kwargs["gateway_auth_file"], "/tmp/gateway-auth.txt")
+        self.assertTrue(final["gateway_reauth_configured"])
+
+    def test_non_string_reauth_fields_are_400(self):
+        with gateway_env(True):
+            for field in ("gateway_reauth_cmd", "gateway_auth_file"):
+                body = dict(VALID_BODY, mode="prune", **{field: 42})
+                status, _, resp = _request(
+                    self.base, "POST", "/api/sweep/start", body
+                )
+                self.assertEqual(status, 400, field)
+                self.assertIn(field, json.loads(resp)["error"])
+        self.assertEqual(FakeRunner.instances, [])
+
+    def test_blank_reauth_fields_are_none(self):
+        final = self._start(dict(
+            VALID_BODY, mode="prune",
+            gateway_reauth_cmd="  ", gateway_auth_file=""))
+        runner = FakeRunner.instances[-1]
+        self.assertIsNone(runner.kwargs["gateway_reauth_cmd"])
+        self.assertIsNone(runner.kwargs["gateway_auth_file"])
+        self.assertFalse(final["gateway_reauth_configured"])
+
+    def test_dashboard_card_has_reauth_hint(self):
+        status, _, body = _request(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        # the prune-mode hint element the status renderer fills
+        # from gateway_reauth_configured
+        self.assertIn(b"sweep_reauth_hint", body)
+        self.assertIn(b"gateway_reauth_configured", body)
 
 
 if __name__ == "__main__":
