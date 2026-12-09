@@ -25,6 +25,42 @@ and watch in real time how hard Ignition is hitting them.
     native device import/export, scripting is the supported route.
   - `devices.json` / CSV manifest for anything else that wants the list.
   - A single `bundle.zip` containing all of the above.
+- **Benchmark reports** with gateway instrumentation: a scorecard
+  (values read/sec, poll efficiency, tag coverage, errors, gateway
+  CPU/memory, StatusPing latency), a one-line verdict, and a
+  `--compare` mode that warns when two runs are not apples-to-apples —
+  built to compare Ignition performance across industrial PCs.
+- **Capacity sweeps** that find a gateway's throughput knee
+  automatically, in two modes: *gate* (fast, device gating) and
+  *prune* (official numbers, true N-tag tree) — with **automatic
+  knee refinement** that bisects the pass/fail bracket down to a
+  configurable tolerance.
+- **Endurance soaks**: hold one fixed load for hours and get a drift
+  verdict (stable / degrading / memory growing / error-prone).
+- **Fault injection**: make a device misbehave on purpose — latency,
+  exceptions, dropped connections, malformed frames, blackouts —
+  from a dashboard toggle or the API, and watch the driver degrade
+  and recover.
+- **Stored reports** on the dashboard: benchmark, sweep, and soak
+  reports listed, viewable, and deletable in one place.
+
+## Test types
+
+One line each; the full guide is `docs/SETUP.md` (overview table
+before §0, report guide in §10).
+
+- **Benchmark** (SETUP §6) — one fixed profile, measured once:
+  how fast is this gateway, right now?
+- **Capacity sweep — gate mode** (SETUP §7.1) — quick capacity
+  check by enabling/disabling whole devices. Minutes, no restarts.
+- **Capacity sweep — prune mode** (SETUP §7.2) — the gateway's
+  tree pruned to each step's exact tag count; the citable number.
+- **Knee refinement** (SETUP §7.4) — bisects the sweep's pass/fail
+  bracket until the knee is pinned to a narrow tag range.
+- **Endurance soak** (SETUP §9) — one fixed load held for hours;
+  proves the gateway *stays* at a rate, and hunts leaks/drift.
+- **Fault injection** (SETUP §8) — not a measurement: breaks
+  devices deliberately to test driver/gateway resilience.
 
 ## Quick start
 
@@ -43,9 +79,22 @@ devices manually and import the tag JSON.
 
 ## Status
 
-Working — core simulator, web UI, REST API, and Ignition exports are
-built and tested (46 tests). Not yet verified against a live Ignition
-gateway; see `PLAN.md` milestones and `docs/API.md`.
+Built and **live-verified** on Dec 8, 2026 against a real Ignition
+**8.3.10** gateway (Mac Mini container), end to end: module install,
+device/tag setup with no Designer, polling at scale, sweeps, soaks,
+and fault injection. Test suite: **400 tests**, all passing.
+
+Headline result (prune sweep with knee refinement, 250 ms scan):
+**max sustainable 479,855 values/s at 93,750 tags**, with the
+capacity knee bracketed to 93,750–96,875 tags. See `docs/SETUP.md`
+§10 for what the numbers mean and how to compare PCs fairly.
+
+## Documentation
+
+- `docs/SETUP.md` — the verified setup + test procedures, the
+  test-type overview, and the consolidated report guide (§10).
+- `docs/API.md` — the REST API and report-file reference.
+- `PLAN.md` — the original build plan (historical; kept as built).
 
 ## License
 

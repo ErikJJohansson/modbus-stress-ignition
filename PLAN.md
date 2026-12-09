@@ -1,5 +1,13 @@
 # Plan
 
+> **Status: COMPLETE — built and live-verified Dec 8, 2026.**
+> This document is the historical build plan, kept as written
+> during the build (milestone notes and test counts below are
+> as of their chunk, not current). The tool has since grown
+> well past this plan — capacity sweeps with knee refinement,
+> endurance soaks, fault injection. Current state lives in
+> `README.md` and `docs/SETUP.md`.
+
 ## Goal
 A single Python process that stress-tests Ignition's Modbus TCP driver:
 N simulated devices, T total tags, live values, observable load, and

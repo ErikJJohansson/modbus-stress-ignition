@@ -19,7 +19,102 @@ when it doesn't.
   the gateway can actually route to, and set the device hostname
   accordingly. The gateway connects *to* the simulator.
 
+## Deployment: same box or a separate simulator host
+
+The simulator is a standalone process and the gateway connects
+*to* it, so it can run in two shapes. They measure different
+things — pick deliberately, and state the topology with any
+results you share (§10 has the comparison rules).
+
+### Same box — simulator on the gateway's host
+
+How the Dec 8 Mini numbers were produced: the simulator runs on
+the gateway's own host (the Mini host, next to the container),
+or on the same machine as a bare-metal Ignition install.
+
+- **Device hostname:** `host.docker.internal` for a Docker
+  gateway; `localhost` for a bare-metal install (§3).
+- **What it measures:** gateway + driver only. Loopback traffic
+  removes the network from the measurement — this is the pure
+  IPC-vs-IPC shape.
+- **The catch — the simulator shares the box.** It is light but
+  not free: measured on the Mini at 250,000 tags it used ~370 MB
+  RSS, plus CPU under load. On a small IPC that footprint
+  competes with the gateway you're measuring — which is itself a
+  good reason to prefer the separate host on constrained
+  hardware.
+
+### Separate host — simulator on its own machine
+
+The simulator runs on a different computer and the gateway
+reaches it over the real network — the plant-realistic shape,
+and the practical one when one sim box serves several gateways
+under test.
+
+- **Simulator host requirements:** Python 3.10+, nothing else —
+  the simulator is standard-library only, on any OS. Give it a
+  stable IP or DNS name; the gateway holds one connection per
+  device.
+- **Network requirements:** inbound TCP on the device ports —
+  the base port plus one per device (default **502–551 for 50
+  devices**) — open through the simulator host's firewall to the
+  gateway. Nothing else needs to reach the simulator except you:
+  the dashboard/API port (18080 here) is for the operator.
+- **Device hostname:** the simulator host's IP or name, entered
+  in the Ignition device connections instead of
+  `host.docker.internal` (§3 cross-references this choice).
+- **Start command:** identical to §1, run on the sim host. The
+  simulator binds all interfaces by default (`--host 0.0.0.0`);
+  pass `--host <address>` to pin it to one interface.
+- **What it measures:** gateway + driver + the real network
+  path — NICs, switch, and wire included. On a healthy LAN that
+  extra term is small: the heaviest load measured on Dec 8
+  (~486,000 values/s) is only ~2–3k Modbus requests/s, **well
+  under 50 Mbps on the wire**, and LAN latency is sub-millisecond
+  against a 250 ms scan class. On gigabit the network is not the
+  bottleneck — the gateway CPU is. If a run's simulator-latency
+  figures climb anyway, you're measuring a wire problem, not the
+  gateway.
+
+### Which to choose
+
+- **Same box** for a pure IPC-vs-IPC comparison, when the IPC
+  has CPU/RAM headroom to spare for the simulator.
+- **Separate host** when the IPC is small (don't let the
+  simulator eat the machine under test), when you want the
+  plant-realistic path, or when one simulator box should serve
+  several gateways in turn.
+- Either way: keep the topology fixed *within* a comparison,
+  and state it with the results — same-host and separate-host
+  numbers are not strictly interchangeable (§10).
+
 ---
+
+## What tests you can run
+
+Six test types, all driven from the same simulator and the same
+benchmark measurement path. Setup (§0–§5) is shared; pick the test
+that answers your question. Report formats for all of them are
+explained in §10.
+
+| Test | Section | Varies / holds | What it proves | Typical duration | What you get |
+|---|---|---|---|---|---|
+| **Benchmark** | §6 | Holds one fixed profile (devices × tags × tag-group rate) | How one known load performs on this gateway, right now | 1 minute (configurable) | Benchmark report: scorecard + verdict, gateway CPU/RSS/ping (§10) |
+| **Capacity sweep — gate mode** | §7.1 | Varies enabled *devices* (whole-device steps); the full max tag tree stays resident | A quick capacity check / regression signal | Minutes; no restarts | Sweep report (mode: `gate`); numbers are engine-state-dependent — not citable |
+| **Capacity sweep — prune mode** | §7.2 | Varies the tag count; the gateway tree is pruned to exactly each step | The gateway's true capacity knee — the citable, cross-PC number | ~30–60 min for the default ladder (exports/imports + a restart per descending step) | Sweep report (mode: `prune`) with the max-sustainable headline |
+| **Knee refinement** | §7.4 | Bisects the sweep's pass/fail bracket (part of a sweep, either mode) | Where the knee *is*, to within the tolerance (default ≤5,000 tags) | Up to 4 extra steps (configurable) | Refined steps in the same sweep report; headline names the final bracket |
+| **Endurance soak** | §9 | Holds one fixed configuration; varies nothing | That the gateway *stays* at a load for hours — drift, error growth, memory creep (leak hunt) | Hours (overnight is the point; any duration works) | Soak report: per-window series + drift analysis + verdict |
+| **Fault injection** | §8 | Holds the load; breaks devices (latency / exception / drop / malformed / blackout) | How the driver and gateway degrade and recover when devices misbehave | As long as you leave the fault on | No report of its own — faults are snapshotted into any benchmark run during the fault (`faults` section + scorecard line) |
+
+**Which one when.** First run on a new PC: a **benchmark** (§6) to
+prove the chain, then a **prune sweep with refinement** (§7.2 +
+§7.4) for the official capacity number. Regression check after a
+gateway change: a **gate sweep** (§7.1) — fast, and a shift in its
+numbers is a real signal even if the absolute values aren't
+citable. Confidence before trusting a PC in production: an
+**overnight soak** (§9) at the refined knee's passing step. Use
+**fault injection** (§8) whenever the question is resilience
+rather than speed.
 
 ## 0. Prerequisites — check these first
 
@@ -78,7 +173,9 @@ when it doesn't.
 
 ## 1. Start the simulator
 
-On the gateway's host machine (the Mini, per the architecture note):
+On the gateway's host machine (the Mini, per the architecture
+note) — or on the separate simulator host, if you chose that
+deployment (see "Deployment" above). The command is the same:
 
 ```bash
 cd ~/modbus-stress-ignition
@@ -160,8 +257,13 @@ POST /data/api/v1/resources/com.inductiveautomation.opcua/device
 ```
 
 `hostname` = how the gateway reaches the simulator, `port` = 502 +
-device index. A `422` mentioning `ModbusTcp` means prerequisite §0.1
-failed — the module isn't installed.
+device index. The `hostname` value follows the deployment you
+chose (see "Deployment: same box or a separate simulator host"
+above): `host.docker.internal` (Docker) or `localhost` (bare
+metal) when the simulator shares the gateway's box — as in the
+examples above — or the simulator host's IP/name when it runs on
+its own machine. A `422` mentioning `ModbusTcp` means
+prerequisite §0.1 failed — the module isn't installed.
 
 > **Warning — the resources route needs the COMPLETE settings tree.**
 > The minimal payload above is the right *shape*, but this driver's
@@ -336,8 +438,9 @@ The sweep has **two modes** (Erik's call, 2026-12-08 — keep both):
 - **`prune` — official numbers.** Each step prunes the gateway's
   tag tree to exactly that step's tags, so the gateway under test
   is a true N-tag gateway. This is the mode for cross-PC
-  comparisons — it produced the reference headline (266,345
-  values/s at 50,000 tags on the Mini gateway). It is slower:
+  comparisons — with knee refinement (§7.4) it produced the
+  current reference headline on the Mini gateway: 479,855
+  values/s at 93,750 tags (§10). It is slower:
   per-step exports/imports, and a gateway restart whenever a prune
   disabled tags (see below).
 
@@ -768,13 +871,14 @@ values/s at P tags; knee refined to between P and F tags (W
 apart)". In the Markdown report, refined rows are marked with a
 † and explained in a footnote.
 
-**The Mini example.** The Dec 8, 2026 ladder on the Mini
-bracketed the knee at 50,000–100,000 tags (99.83% at 50k,
-85.63% at 100k) and stopped there. With refinement on, that same
-sweep would have continued: 75,000 tags next, then 62,500 or
-87,500 depending on the outcome, and so on — ending with a
-bracket at most 5,000 tags wide after at most 4 extra steps,
-instead of a 50,000-tag shrug.
+**The Mini example.** The first Dec 8, 2026 prune ladder on the
+Mini bracketed the knee at 50,000–100,000 tags (99.83% at 50k,
+85.63% at 100k) and stopped there — a 50,000-tag shrug. The
+refined re-run later that day bisected for real: 75,000 tags at
+100.01%, 87,500 at 97.37%, 93,750 at 95.93%, 96,875 at 92.12% —
+ending with the knee bracketed to 93,750–96,875 (3,125 apart,
+inside the 5,000 tolerance) and the headline at 479,855
+values/s. Full numbers in §10.
 
 
 ## 8. Fault injection (make a device misbehave)
@@ -805,10 +909,10 @@ records the fault in its `faults` snapshot and scorecard):
 watch the driver reconnect and the device's tags go bad, then good:
 
 ```bash
-curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+curl -X POST localhost:18080/api/faults -H 'Content-Type: application/json' \
   -d '{"device": "Stress07", "fault": {"type": "drop", "percent": 100}}'
 # …watch the gateway's device status for Stress07…
-curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+curl -X POST localhost:18080/api/faults -H 'Content-Type: application/json' \
   -d '{"device": "Stress07", "fault": null}'
 ```
 
@@ -821,9 +925,9 @@ efficiency sag and the gateway's StatusPing latency climb while
 the healthy devices keep up:
 
 ```bash
-curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+curl -X POST localhost:18080/api/faults -H 'Content-Type: application/json' \
   -d '{"device": "Stress03", "fault": {"type": "latency", "delay_ms": 300, "jitter_ms": 50}}'
-curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+curl -X POST localhost:18080/api/faults -H 'Content-Type: application/json' \
   -d '{"device": "Stress04", "fault": {"type": "latency", "delay_ms": 300, "jitter_ms": 50}}'
 ```
 
@@ -832,7 +936,7 @@ Modbus exception; watch the gateway's error handling and whether
 the error load spills onto the healthy devices:
 
 ```bash
-curl -X POST localhost:8080/api/faults -H 'Content-Type: application/json' \
+curl -X POST localhost:18080/api/faults -H 'Content-Type: application/json' \
   -d '{"device": "Stress05", "fault": {"type": "exception", "exception_code": 4, "percent": 100}}'
 ```
 
@@ -872,7 +976,7 @@ Two ways to run one:
 
 ```bash
 python -m modbus_stress.soak --duration 8h --sample 60 \
-    --label overnight --sim-url http://127.0.0.1:8080 \
+    --label overnight --sim-url http://127.0.0.1:18080 \
     --gateway-url http://127.0.0.1:8088 --out reports
 ```
 
@@ -928,6 +1032,180 @@ leave it polling, and soak it overnight — `--duration 8h
 --sample 60`. A gateway that holds its knee for eight hours with
 a flat RSS slope is a very different claim from one that merely
 touched it for 30 seconds.
+
+## 10. The reports
+
+Every test writes a report, and every report is a **pair of files**
+in the simulator's reports directory (`./reports` by default,
+`--reports-dir` on the app CLI): a `.json` (the data) and a `.md`
+(the same content rendered for humans). The dashboard's **Reports**
+card lists everything in that directory — view the Markdown, open
+the JSON, or delete a report (per-row **Delete** button; it removes
+both files). Schemas live in docs/API.md; this section is about
+*reading* them.
+
+### The four kinds
+
+| Kind | `kind` field | Written by | File name |
+|---|---|---|---|
+| Benchmark | *(none — the original shape; it has `report_version` instead)* | §6 benchmark CLI (and `GET /api/report` on a running simulator) | `<timestamp>-<label>.json` / `.md` |
+| Capacity sweep | `capacity-sweep` | §7 sweep CLI or dashboard sweep card | `sweep-<timestamp>-<label>.json` / `.md` |
+| Endurance soak | `endurance-soak` | §9 soak CLI or dashboard soak card | `soak-<timestamp>-<label>.json` / `.md` |
+| Compare | *(not a file)* | `benchmark --compare A.json B.json` | printed side-by-side table only |
+
+In the dashboard listing, sweep and soak entries are typed by
+their `kind` and soak entries show their verdict; benchmark
+entries show their scorecard metrics directly (sweep metrics live
+in the step rows, so a sweep lists with null headline metrics —
+open it to read the steps).
+
+### The benchmark scorecard, field by field
+
+Every benchmark report — and every sweep step, which is measured
+by the same path — leads with a **scorecard**. Plain meanings:
+
+- **Values read/sec** — tag values the gateway actually read per
+  second, counted at the simulator. This is the throughput number;
+  everything else is context for it.
+- **Poll efficiency %** — values read/sec ÷ the *demanded* rate
+  (total tags ÷ tag-group rate: 93,750 tags at 250 ms demand
+  375,000 updates/sec). 100% means the gateway is delivering every
+  tag at its configured rate. **It can exceed 100%** — the
+  demanded rate assumes one value per tag per cycle, but the
+  driver packs many registers per request and poll cycles aren't
+  phase-locked to the measurement window, so a healthy gateway can
+  read slightly ahead of the nominal demand (the Mini has recorded
+  100.15%).
+- **Effective update interval** — the rate each tag *actually*
+  experiences: tag-group rate ÷ efficiency. At 250 ms configured
+  and 25% efficiency, your tags really update every ~1,000 ms
+  whatever the configuration says. This is the number to quote
+  when someone asks "how stale is my data at this load?"
+- **Worst 5 s window** — the lowest values/sec of any 5-second
+  bucket in the run. The average can hide a stall; this can't.
+- **Tag coverage %** — share of tags read *completely* at least
+  once in the window (a multi-register tag counts only when **all**
+  its registers were read — the simulator tracks register-level
+  read bitmaps). 100% proves every tag really polled; anything
+  less means some tags never moved, however good the throughput
+  looks.
+- **Requests/s** (in the detail under the scorecard) — Modbus
+  requests per second at the simulator; with avg values/request
+  it shows how well the driver packs reads.
+- **Errors** — requests the simulator answered with an exception
+  or couldn't satisfy, plus the error rate %. A clean run is 0;
+  the sweeps refuse to count a step with errors as a measurement.
+- **Gateway CPU / RSS peaks** — the gateway Java process's peak
+  CPU (% of one core, so 400% = four cores busy) and peak memory
+  during the run, sampled on the gateway's host. **Null on
+  container gateways** observed from outside (like the Mini's) —
+  the process isn't visible from the host; the fields degrade to
+  null rather than erroring. On bare-metal IPCs they are the
+  primary saturation signal.
+- **Gateway ping p95** — the 95th-percentile latency of the
+  gateway's own StatusPing endpoint during the run: how responsive
+  the gateway *itself* felt under load, independent of polling.
+- **Simulator latency** (avg/p95/max in the detail) — how long the
+  simulator took to answer. It should be ~0.2 ms; if it ever
+  rivals the gateway's numbers, the simulator host is the
+  bottleneck and the run says nothing about the gateway.
+
+### The verdicts and headlines
+
+**Benchmark verdict** (`scorecard.verdict`) — one sentence, built
+only from evidence in the report: "Keeping up" at ≥98%
+efficiency; "Gateway-bound" when below rate with the gateway CPU
+saturated or its StatusPing p95 ≥ 50 ms while simulator latency
+stayed under 1 ms (labelled "(inferred)" when gateway CPU wasn't
+visible); an explicit refusal to attribute when the simulator
+itself was slow; "No traffic" when the gateway never polled.
+
+**Sweep headline** (`headline` in the JSON, top of the Markdown)
+— **max sustainable values/sec**: the highest throughput among
+steps that held at/above the efficiency threshold (default 95%),
+and the tag count it was achieved at. When a step fell below the
+threshold, the knee is bracketed; with refinement (§7.4) the
+headline names the final bracket (`knee_bracket_tags`, e.g.
+93,750–96,875). When every step passed, the headline says the
+knee was *not reached* and the figure is a floor, not a ceiling.
+Every sweep report is stamped with its **mode** (profile, every
+step row, top of the Markdown).
+
+> **Why gate and prune numbers must never be compared.** A
+> gate-mode step measures a gateway with the *full max tag tree
+> resident* and only some devices enabled — the gateway still
+> books every idle tag, and its running engine's history changes
+> what it executes. A prune-mode step measures a gateway whose
+> tree contains *exactly* that step's tags. Same tag total, two
+> different machines under test. Compare gate with gate (same
+> setup) and prune with prune, never across.
+
+**Soak verdict** (`summary.verdict`) — one line, strongest signal
+wins, numbers stated:
+
+- **Stable** — throughput drift within ±5% across the run, no
+  significant memory growth, errors in at most a stray window.
+- **Degrading throughput** — first-third vs last-third throughput
+  fell ≥5% across the run.
+- **Gateway memory growing — possible leak** — gateway RSS slope
+  above 50 MB/hour.
+- **Error-prone** — errors in more than 25% of windows, or any
+  dead (zero-traffic) window after the first.
+
+If gateway memory wasn't visible (container gateways), every
+verdict says so — "Stable" then certifies throughput only.
+
+### Comparing PCs apples-to-apples
+
+The whole point of the exercise — and the reports are built to
+keep you honest:
+
+- **Same profile or it doesn't count.** Same devices, tag total,
+  tag group, and duration. `benchmark --compare` prints the
+  side-by-side table and warns loudly (**NOT APPLES-TO-APPLES**)
+  when the profiles differ; sweep comparisons need the same
+  ladder, threshold, and mode.
+- **The environment fingerprint travels with the report.** Each
+  report records the simulator host (hostname, platform, Python,
+  CPUs), the gateway identity you passed (`--gateway-label`,
+  `--gateway-version`, `--gateway-host`), the sampled gateway
+  performance, and — in `gateway_config` — the gateway's
+  Ignition/Java versions and its **JVM heap** (from the process
+  command line on bare metal, or from `ignition.conf` via
+  `--gateway-conf`: the Mini gateway runs 256 MB initial /
+  12,288 MB max). A number without its heap and host is not a
+  comparison, it's an anecdote.
+- **Topology is part of the run's context too.** Every benchmark
+  report records the simulator host (`simulator_host`: hostname,
+  platform, Python, CPU count) — but *where* that host sits
+  relative to the gateway is not a report field. Same-host runs
+  measure the gateway alone; separate-host runs measure gateway
+  + network, so results from different topologies are **not
+  strictly apples-to-apples** either. Note the topology (and the
+  sim host) alongside any report you hand over — the same spirit
+  as the gate/prune mode stamp: if it isn't stated, it didn't
+  happen the same way. (Setup for both shapes: "Deployment: same
+  box or a separate simulator host" in the framing above §0.)
+- **Quote the mode and the scan rate with the number.** "479,855
+  values/s" means nothing without "prune mode, 250 ms scan" —
+  both are in every headline's profile.
+
+**Worked example — the Mini gateway, Dec 8, 2026** (Ignition
+8.3.10 container, heap 256/12,288 MB, 50 devices, Stress_250ms).
+The first prune ladder measured 50,000 tags at 99.83% and
+100,000 at 85.63% — headline 266,345 values/s at 50,000 tags, knee
+somewhere in a 50,000-tag gap. The refined prune sweep then
+measured: 50,000 tags at **100.15%** (267,192 values/s), 100,000
+at **91.11%** (485,981 values/s — the highest raw throughput ever
+recorded from this gateway, but below the 95% bar), and bisected
+75,000 (100.01%) → 87,500 (97.37%) → **93,750 (95.93%)** →
+96,875 (92.12%). Final headline: **max sustainable 479,855
+values/s at 93,750 tags, knee bracketed to 93,750–96,875**. A
+5-minute soak at 93,750 tags the same day returned **Stable**
+(~450,000 values/s across all five windows, zero errors — a few
+points under the sweep's figure because the gateway had just
+restarted — a cold JVM — while the sweep's gateway was warmed
+up).
 
 ## Cleanup
 
